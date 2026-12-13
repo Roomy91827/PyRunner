@@ -620,7 +620,7 @@ local ModuleLoading = {}
 
 local function Download(URL)
 	local Success, Result = pcall(function()
-		return HttpService:GetAsync(URL)
+		return game:HttpGet(URL)
 	end)
 
 	if not Success then
