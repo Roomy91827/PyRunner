@@ -1,0 +1,675 @@
+-- collections: Counter, defaultdict, OrderedDict, deque and namedtuple.
+-- The interpreter cannot subclass dict, list or tuple, so each object here is a real dict, list or
+-- tuple (len, loops, indexing and json work on it) that is registered in py.subtypes with what
+-- makes it different. `env` comes from the interpreter.
+return function(env)
+	local py, fail = env.py, env.fail
+	local module = {}
+
+	local function define(name, constructor)
+		module[name] = env.keyword(constructor)
+		env.name(module[name], name)
+		py.typeNames[module[name]] = "collections." .. name
+		return module[name]
+	end
+
+	local function register(object, info)
+		py.subtypes[object] = info
+		return object
+	end
+
+	local function arguments(name, args, kw, lowest, highest, keywords)
+		if args.n < lowest or args.n > highest then
+			fail("TypeError: " .. name .. "() takes from " .. lowest .. " to " .. highest .. " positional arguments but " .. args.n .. " were given")
+		end
+		if keywords ~= true then
+			for key in kw do
+				if not (keywords and keywords[key]) then fail("TypeError: " .. name .. "() got an unexpected keyword argument '" .. key .. "'") end
+			end
+		end
+	end
+
+	-- A method bound to its object: fn(args, kw), without self.
+	local function method(name, lowest, highest, implementation, keywords)
+		return env.method(function(args, kw)
+			arguments(name, args, kw, lowest, highest, keywords)
+			return implementation(table.unpack(args, 1, args.n))
+		end)
+	end
+
+	local function integer(value, what)
+		if type(value) == "boolean" then return if value then 1 else 0 end
+		if not env.Numbers.isNumeric(value) or env.Numbers.isFloat(value) then
+			fail("TypeError: '" .. env.typeName(value) .. "' object cannot be interpreted as an integer")
+		end
+		local n = env.Numbers.toNumber(value)
+		if type(n) ~= "number" or n % 1 ~= 0 then fail("TypeError: " .. what .. " must be an integer") end
+		return n
+	end
+
+	local function keysOf(d)
+		local keys = py.dictKeys(d)
+		for i = 1, #keys do keys[i] = py.load(keys[i]) end
+		return keys
+	end
+	local function read(d, key)
+		return py.load(py.dictGet(d, env.key(d, key)))
+	end
+	local function store(d, key, value)
+		py.dictSet(d, env.key(d, key), value)
+	end
+	local function has(d, key)
+		return py.dictGet(d, env.key(d, key)) ~= nil
+	end
+	local function dictBody(d, show, seen)
+		if seen[d] then return "{...}" end
+		seen[d] = true
+		local parts = {}
+		for _, key in py.dictKeys(d) do
+			table.insert(parts, show(key, seen, true) .. ": " .. show(py.dictGet(d, key), seen, true))
+		end
+		seen[d] = nil
+		return "{" .. table.concat(parts, ", ") .. "}"
+	end
+	local function addKeywords(d, kw)
+		for _, name in env.keywordNames(kw) do store(d, name, py.load(kw[name])) end
+	end
+	local function copyInto(target, source)
+		env.merge(target, source)
+		return target
+	end
+
+	---------------------------------------------------------------- Counter
+	local Counter, newCounter
+
+	local function count(c, key, amount, operation)
+		local current = if has(c, key) then read(c, key) else 0
+		store(c, key, env.binary(operation, current, amount))
+	end
+	local function feed(c, source, kw, operation)
+		if source ~= nil then
+			if py.isDict(source) then
+				for _, key in keysOf(source) do count(c, key, read(source, key), operation) end
+			else
+				for _, item in env.items(source) do count(c, py.load(item), 1, operation) end
+			end
+		end
+		for _, name in env.keywordNames(kw) do count(c, name, py.load(kw[name]), operation) end
+	end
+
+	-- Keys with their counts, largest first; ties keep insertion order.
+	local function ranked(c)
+		local rows = {}
+		for i, key in keysOf(c) do rows[i] = { key = key, value = read(c, key), index = i } end
+		table.sort(rows, function(a, b)
+			if env.less(b.value, a.value) then return true end
+			if env.less(a.value, b.value) then return false end
+			return a.index < b.index
+		end)
+		return rows
+	end
+
+	local function positive(c, keep)
+		for _, key in keysOf(c) do
+			if not env.less(0, read(c, key)) then py.dictRemove(c, env.key(c, key)) end
+		end
+		return c
+	end
+
+	local counterInfo
+	local COUNTER_OPERATORS = { ["+"] = true, ["-"] = true, ["|"] = true, ["&"] = true }
+
+	function newCounter()
+		return register(py.newDict({}), counterInfo)
+	end
+
+	counterInfo = {
+		name = "Counter",
+		repr = function(c, seen, show)
+			if #py.dictKeys(c) == 0 then return "Counter()" end
+			local parts = {}
+			for _, row in ranked(c) do
+				table.insert(parts, show(py.store(row.key), seen, true) .. ": " .. show(py.store(row.value), seen, true))
+			end
+			return "Counter({" .. table.concat(parts, ", ") .. "})"
+		end,
+		missing = function() return 0 end,
+		copy = function(c) return copyInto(newCounter(), c) end,
+		-- +c keeps the positive counts; -c keeps the negative ones, negated.
+		unary = function(operator, c)
+			local result = newCounter()
+			for _, key in keysOf(c) do
+				local value = read(c, key)
+				if operator == "-" then value = env.binary("-", 0, value) end
+				if env.less(0, value) then store(result, key, value) end
+			end
+			return result
+		end,
+		-- Counter <, <=, >, >= compare every count; a missing count is 0.
+		compare = function(operator, a, b)
+			if py.subtypes[a] ~= counterInfo or py.subtypes[b or false] ~= counterInfo then return nil end
+			local atMost = operator == "<" or operator == "<="
+			for _, pair in { { a, b }, { b, a } } do
+				for _, key in keysOf(pair[1]) do
+					local x = if has(a, key) then read(a, key) else 0
+					local y = if has(b, key) then read(b, key) else 0
+					if (if atMost then env.less(y, x) else env.less(x, y)) then return false end
+				end
+			end
+			if operator == "<" or operator == ">" then return not counterInfo.equal(a, b) end
+			return true
+		end,
+		equal = function(a, b)
+			if not (py.subtypes[a] == counterInfo and py.subtypes[b] == counterInfo) then return nil end
+			for _, pair in { { a, b }, { b, a } } do
+				for _, key in keysOf(pair[1]) do
+					local other = if has(pair[2], key) then read(pair[2], key) else 0
+					if not env.equal(read(pair[1], key), other) then return false end
+				end
+			end
+			return true
+		end,
+		binary = function(operator, a, b, inPlace)
+			if not COUNTER_OPERATORS[operator] or py.subtypes[a] ~= counterInfo or py.subtypes[b] ~= counterInfo then return nil end
+			local result = newCounter()
+			local seen = {}
+			for _, source in { a, b } do
+				for _, key in keysOf(source) do
+					local canonical = py.canon(env.key(a, key))
+					if not seen[canonical] then
+						seen[canonical] = true
+						local x = if has(a, key) then read(a, key) else 0
+						local y = if has(b, key) then read(b, key) else 0
+						local value
+						if operator == "+" or operator == "-" then
+							value = env.binary(operator, x, y)
+						elseif operator == "|" then
+							value = if env.less(x, y) then y else x
+						else
+							value = if env.less(y, x) then y else x
+						end
+						if env.less(0, value) then store(result, key, value) end
+					end
+				end
+			end
+			if not inPlace then return result end
+			for _, key in keysOf(a) do py.dictRemove(a, env.key(a, key)) end
+			return copyInto(a, result)
+		end,
+		get = function(c, name)
+			if name == "most_common" then
+				return method(name, 0, 1, function(n)
+					local rows = ranked(c)
+					local limit = if n == nil then #rows else math.clamp(integer(n, "n"), 0, #rows)
+					local result = {}
+					for i = 1, limit do result[i] = py.newTuple({ rows[i].key, rows[i].value }) end
+					return py.newList(result)
+				end)
+			elseif name == "elements" then
+				return method(name, 0, 0, function()
+					local result = {}
+					for _, key in keysOf(c) do
+						local times = integer(read(c, key), "count")
+						if times > env.maxItems - #result then fail("MemoryError: result is too large", true) end
+						for _ = 1, times do
+							if #result >= env.maxItems then fail("MemoryError: result is too large", true) end
+							table.insert(result, py.store(key))
+						end
+					end
+					local index = 0
+					return env.iterator(function()
+						index += 1
+						return result[index]
+					end)
+				end)
+			elseif name == "update" or name == "subtract" then
+				return env.method(function(args, kw)
+					arguments(name, args, kw, 0, 1, true)
+					feed(c, args[1], kw, if name == "update" then "+" else "-")
+				end)
+			elseif name == "total" then
+				return method(name, 0, 0, function()
+					local sum = 0
+					for _, key in keysOf(c) do sum = env.binary("+", sum, read(c, key)) end
+					return sum
+				end)
+			elseif name == "copy" then
+				return method(name, 0, 0, function() return counterInfo.copy(c) end)
+			end
+			return nil
+		end,
+	}
+
+	Counter = define("Counter", function(args, kw)
+		arguments("Counter", args, kw, 0, 1, true)
+		local c = newCounter()
+		feed(c, args[1], kw, "+")
+		return c
+	end)
+	counterInfo.class = Counter
+	py.fnAttributes[Counter] = {
+		fromkeys = function() fail("NotImplementedError: Counter.fromkeys() is undefined.  Use Counter(iterable) instead.") end,
+	}
+
+	---------------------------------------------------------------- defaultdict
+	local defaultdict
+	local factories = setmetatable({}, { __mode = "k" })
+	local defaultInfo
+
+	local function newDefault(factory)
+		local d = register(py.newDict({}), defaultInfo)
+		factories[d] = factory
+		return d
+	end
+
+	defaultInfo = {
+		name = "defaultdict",
+		repr = function(d, seen, show)
+			local factory = factories[d]
+			return "defaultdict(" .. (if factory == nil then "None" else env.repr(factory)) .. ", " .. dictBody(d, show, seen) .. ")"
+		end,
+		missing = function(d, key)
+			local factory = factories[d]
+			if factory == nil then return nil end
+			local value = py.store(env.invoke(factory)) -- stored form, so a factory that returns None still works
+			store(d, key, value)
+			return value
+		end,
+		copy = function(d) return copyInto(newDefault(factories[d]), d) end,
+		set = function(d, name, value)
+			if name ~= "default_factory" then fail("AttributeError: 'collections.defaultdict' object has no attribute '" .. name .. "'") end
+			if value ~= nil and not env.callable(value) then fail("TypeError: first argument must be callable or None") end
+			factories[d] = value
+		end,
+		deepcopy = function(d, deep, memo)
+			local result = newDefault(factories[d])
+			memo[d] = result
+			for _, key in keysOf(d) do store(result, py.load(deep(py.store(key))), py.load(deep(py.dictGet(d, env.key(d, key))))) end
+			return result
+		end,
+		get = function(d, name)
+			if name == "default_factory" then
+				return if factories[d] == nil then py.NONE else factories[d]
+			elseif name == "copy" then
+				return method(name, 0, 0, function() return defaultInfo.copy(d) end)
+			elseif name == "__copy__" then
+				return method(name, 0, 0, function() return defaultInfo.copy(d) end)
+			end
+			return nil
+		end,
+	}
+
+	defaultdict = define("defaultdict", function(args, kw)
+		local factory = args[1]
+		if factory ~= nil and not env.callable(factory) then fail("TypeError: first argument must be callable or None") end
+		if args.n > 2 then fail("TypeError: dict expected at most 1 argument, got " .. (args.n - 1)) end
+		local d = newDefault(factory)
+		if args.n == 2 then env.merge(d, args[2]) end
+		addKeywords(d, kw)
+		return d
+	end)
+	defaultInfo.class = defaultdict
+
+	---------------------------------------------------------------- OrderedDict
+	local OrderedDict
+	local orderedInfo
+
+	local function newOrdered()
+		return register(py.newDict({}), orderedInfo)
+	end
+
+	orderedInfo = {
+		name = "OrderedDict",
+		repr = function(d, seen, show)
+			if #py.dictKeys(d) == 0 then return "OrderedDict()" end
+			return "OrderedDict(" .. dictBody(d, show, seen) .. ")"
+		end,
+		copy = function(d) return copyInto(newOrdered(), d) end,
+		-- Order matters only between two OrderedDicts.
+		equal = function(a, b)
+			if not (py.subtypes[a] == orderedInfo and py.subtypes[b] == orderedInfo) then return nil end
+			local first, second = keysOf(a), keysOf(b)
+			if #first ~= #second then return false end
+			for i = 1, #first do
+				if not env.equal(first[i], second[i]) or not env.equal(read(a, first[i]), read(b, second[i])) then return false end
+			end
+			return true
+		end,
+		get = function(d, name)
+			if name == "move_to_end" then
+				return method(name, 1, 2, function(key, last)
+					if not has(d, key) then env.keyError(key) end
+					local value = read(d, key)
+					py.dictRemove(d, env.key(d, key))
+					if last == nil or py.truthy(last) then
+						store(d, key, value)
+						return
+					end
+					local rest = {}
+					for i, other in keysOf(d) do rest[i] = { other, read(d, other) } end
+					for _, row in rest do py.dictRemove(d, env.key(d, row[1])) end
+					store(d, key, value)
+					for _, row in rest do store(d, row[1], row[2]) end
+				end, { last = true })
+			elseif name == "popitem" then
+				return env.method(function(args, kw)
+					arguments(name, args, kw, 0, 1, { last = true })
+					local last = args[1]
+					if last == nil and kw.last ~= nil then last = py.load(kw.last) end
+					local keys = keysOf(d)
+					if #keys == 0 then env.keyError("dictionary is empty") end
+					local key = keys[if last == nil or py.truthy(last) then #keys else 1]
+					local value = read(d, key)
+					py.dictRemove(d, env.key(d, key))
+					return py.newTuple({ key, value })
+				end)
+			elseif name == "copy" then
+				return method(name, 0, 0, function() return orderedInfo.copy(d) end)
+			end
+			return nil
+		end,
+	}
+
+	OrderedDict = define("OrderedDict", function(args, kw)
+		arguments("OrderedDict", args, kw, 0, 1, true)
+		local d = newOrdered()
+		if args.n == 1 then env.merge(d, args[1]) end
+		addKeywords(d, kw)
+		return d
+	end)
+	orderedInfo.class = OrderedDict
+	py.fnAttributes[OrderedDict] = {
+		fromkeys = function(keys, default)
+			local d = newOrdered()
+			for _, key in env.items(keys) do store(d, py.load(key), default) end
+			return d
+		end,
+	}
+
+	---------------------------------------------------------------- deque
+	-- A list underneath. popleft and appendleft shift the items (table.remove / insert).
+	local deque
+	local limits = setmetatable({}, { __mode = "k" })
+	local dequeInfo
+
+	local function add(q, value, left)
+		local limit = limits[q]
+		if limit == 0 then return end
+		if limit and #q >= limit then table.remove(q, if left then #q else 1) end
+		if #q >= env.maxItems then fail("MemoryError: result is too large", true) end
+		if left then table.insert(q, 1, py.store(value)) else table.insert(q, py.store(value)) end
+	end
+	local function extend(q, source, left)
+		for _, item in env.items(source) do add(q, py.load(item), left) end
+		return q
+	end
+	local function newDeque(limit)
+		local q = register(py.newList({}), dequeInfo)
+		limits[q] = limit
+		return q
+	end
+	local function find(q, value)
+		for i = 1, #q do
+			if env.equal(py.load(q[i]), value) then return i end
+		end
+		return nil
+	end
+
+	dequeInfo = {
+		name = "deque",
+		repr = function(q, seen, show)
+			if seen[q] then return "[...]" end
+			seen[q] = true
+			local parts = {}
+			for i = 1, #q do parts[i] = show(q[i], seen, true) end
+			seen[q] = nil
+			local limit = limits[q]
+			return "deque([" .. table.concat(parts, ", ") .. "]" .. (if limit then ", maxlen=" .. limit else "") .. ")"
+		end,
+		copy = function(q)
+			local result = newDeque(limits[q])
+			table.move(q, 1, #q, 1, result)
+			return result
+		end,
+		deepcopy = function(q, deep, memo)
+			local result = newDeque(limits[q])
+			memo[q] = result
+			for i = 1, #q do result[i] = deep(q[i]) end
+			return result
+		end,
+		equal = function(a, b)
+			if not (py.subtypes[a] == dequeInfo and py.subtypes[b] == dequeInfo) then return false end
+			return nil -- then compared item by item, like a list
+		end,
+		binary = function(operator, a, b, inPlace)
+			if operator ~= "+" or py.subtypes[a] ~= dequeInfo then return nil end
+			if inPlace then return extend(a, b) end
+			if py.subtypes[b] ~= dequeInfo then fail("TypeError: can only concatenate deque to deque") end
+			return extend(dequeInfo.copy(a), b)
+		end,
+		get = function(q, name)
+			if name == "append" or name == "appendleft" then
+				return method(name, 1, 1, function(value) add(q, value, name == "appendleft") end)
+			elseif name == "pop" or name == "popleft" then
+				return method(name, 0, 0, function()
+					if #q == 0 then fail("IndexError: pop from an empty deque") end
+					return py.load(table.remove(q, if name == "pop" then #q else 1))
+				end)
+			elseif name == "extend" or name == "extendleft" then
+				return method(name, 1, 1, function(source) extend(q, source, name == "extendleft") end)
+			elseif name == "rotate" then
+				return method(name, 0, 1, function(n)
+					if #q == 0 then return end
+					local shift = (if n == nil then 1 else integer(n, "n")) % #q
+					local old = table.clone(q)
+					for i = 1, #old do q[(i - 1 + shift) % #old + 1] = old[i] end
+				end)
+			elseif name == "maxlen" then
+				return limits[q] or py.NONE
+			elseif name == "clear" then
+				return method(name, 0, 0, function() table.clear(q) end)
+			elseif name == "copy" then
+				return method(name, 0, 0, function() return dequeInfo.copy(q) end)
+			elseif name == "reverse" then
+				return method(name, 0, 0, function()
+					for i = 1, #q // 2 do q[i], q[#q - i + 1] = q[#q - i + 1], q[i] end
+				end)
+			elseif name == "count" then
+				return method(name, 1, 1, function(value)
+					local total = 0
+					for i = 1, #q do
+						if env.equal(py.load(q[i]), value) then total += 1 end
+					end
+					return total
+				end)
+			elseif name == "index" then
+				return method(name, 1, 1, function(value)
+					local i = find(q, value)
+					if not i then fail("ValueError: " .. env.repr(value) .. " is not in deque") end
+					return i - 1
+				end)
+			elseif name == "remove" then
+				return method(name, 1, 1, function(value)
+					local i = find(q, value)
+					if not i then fail("ValueError: deque.remove(x): x not in deque") end
+					table.remove(q, i)
+				end)
+			elseif name == "insert" then
+				return method(name, 2, 2, function(at, value)
+					if limits[q] and #q >= limits[q] then fail("IndexError: deque already at its maximum size") end
+					local index = integer(at, "index")
+					if index < 0 then index = math.max(0, #q + index) end
+					table.insert(q, math.min(index, #q) + 1, py.store(value))
+				end)
+			elseif name == "sort" then
+				fail("AttributeError: 'deque' object has no attribute 'sort'")
+			end
+			return nil
+		end,
+	}
+
+	deque = define("deque", function(args, kw)
+		arguments("deque", args, kw, 0, 2, { iterable = true, maxlen = true })
+		local source, limit = args[1], args[2]
+		if source == nil and kw.iterable ~= nil then source = py.load(kw.iterable) end
+		if limit == nil and kw.maxlen ~= nil then limit = py.load(kw.maxlen) end
+		if limit ~= nil then
+			limit = integer(limit, "maxlen")
+			if limit < 0 then fail("ValueError: maxlen must be non-negative") end
+		end
+		local q = newDeque(limit)
+		if source ~= nil then extend(q, source) end
+		return q
+	end)
+	dequeInfo.class = deque
+
+	---------------------------------------------------------------- namedtuple
+	local KEYWORDS = {}
+	for word in string.gmatch([[False None True and as assert async await break class continue def del elif else except
+		finally for from global if import in is lambda nonlocal not or pass raise return try while with yield]], "%S+") do
+		KEYWORDS[word] = true
+	end
+	local function identifier(name)
+		return string.match(name, "^[%a_\128-\255][%w_\128-\255]*$") ~= nil and not KEYWORDS[name]
+	end
+
+	define("namedtuple", function(args, kw)
+		arguments("namedtuple", args, kw, 2, 2, { rename = true, defaults = true, module = true })
+		local typeName, spec = args[1], args[2]
+		if type(typeName) ~= "string" or not identifier(typeName) then
+			fail("ValueError: Type names and field names must be valid identifiers: " .. env.repr(typeName))
+		end
+
+		local fields = {}
+		if type(spec) == "string" then
+			for field in string.gmatch(spec, "[^%s,]+") do table.insert(fields, field) end
+		else
+			for _, item in env.items(spec) do table.insert(fields, env.str(py.load(item))) end
+		end
+		local rename = py.truthy(py.load(kw.rename))
+		local positions = {}
+		for i, field in fields do
+			local problem = if not identifier(field) then "Type names and field names must be valid identifiers"
+				elseif string.sub(field, 1, 1) == "_" then "Field names cannot start with an underscore"
+				elseif positions[field] then "Encountered duplicate field name"
+				else nil
+			if problem then
+				if not rename then fail("ValueError: " .. problem .. ": " .. env.repr(field)) end
+				field = "_" .. (i - 1)
+				fields[i] = field
+			end
+			positions[field] = i
+		end
+
+		local defaults = {}
+		local given = py.load(kw.defaults)
+		if given ~= nil then
+			defaults = env.items(given)
+			if #defaults > #fields then fail("TypeError: Got more default values than field names") end
+		end
+
+		-- _field_defaults maps only the rightmost len(defaults) fields, in field order.
+		local fieldDefaults = py.newDict({})
+		for i = 1, #defaults do py.dictSet(fieldDefaults, fields[#fields - #defaults + i], py.load(defaults[i])) end
+		local moduleName = "__main__"
+		if kw.module ~= nil and py.load(kw.module) ~= nil then moduleName = env.str(py.load(kw.module)) end
+
+		local class, info
+		local cache = setmetatable({}, { __mode = "v" }) -- equal instances are one object, like tuples
+
+		local function make(values)
+			local parts = {}
+			for i, value in values do parts[i] = env.identity(value) end
+			local key = table.concat(parts, ",")
+			local object = cache[key]
+			if not object then
+				object = table.freeze(setmetatable(table.clone(values), py.TupleMeta))
+				cache[key] = object
+				register(object, info)
+			end
+			return object
+		end
+
+		local function asDict(object)
+			local result = py.newDict({})
+			for i, field in fields do py.dictSet(result, field, py.load(object[i])) end
+			return result
+		end
+
+		local make_ = env.method(function(a, k)
+			arguments("_make", a, k, 1, 1)
+			local values = env.items(a[1])
+			if #values ~= #fields then fail("TypeError: Expected " .. #fields .. " arguments, got " .. #values) end
+			return make(values)
+		end)
+
+		info = {
+			name = typeName,
+			tuple = true,
+			repr = function(object, seen, show)
+				local parts = {}
+				for i, field in fields do parts[i] = field .. "=" .. show(object[i], seen, true) end
+				return typeName .. "(" .. table.concat(parts, ", ") .. ")"
+			end,
+			copy = function(object) return object end,
+			deepcopy = function(object, deep, memo)
+				local values = {}
+				for i = 1, #object do values[i] = deep(object[i]) end
+				local result = make(values)
+				memo[object] = result
+				return result
+			end,
+			get = function(object, name)
+				if positions[name] then
+					return object[positions[name]]
+				elseif name == "_fields" then
+					return py.newTuple(table.clone(fields))
+				elseif name == "_field_defaults" then
+					return fieldDefaults
+				elseif name == "__module__" then
+					return moduleName
+				elseif name == "_make" then
+					return make_
+				elseif name == "_asdict" then
+					return method(name, 0, 0, function() return asDict(object) end)
+				elseif name == "_replace" then
+					return env.method(function(a, k)
+						arguments(name, a, {}, 0, 0)
+						local values = table.clone(object)
+						for _, field in env.keywordNames(k) do
+							if not positions[field] then fail("TypeError: Got unexpected field names: ['" .. field .. "']") end
+							values[positions[field]] = py.store(py.load(k[field]))
+						end
+						return make(values)
+					end)
+				end
+				return nil
+			end,
+		}
+
+		class = env.keyword(function(a, k)
+			if a.n > #fields then
+				fail("TypeError: " .. typeName .. ".__new__() takes " .. (#fields + 1) .. " positional arguments but " .. (a.n + 1) .. " were given")
+			end
+			for name in k do
+				if not positions[name] then fail("TypeError: " .. typeName .. ".__new__() got an unexpected keyword argument '" .. name .. "'") end
+				if positions[name] <= a.n then fail("TypeError: " .. typeName .. ".__new__() got multiple values for argument '" .. name .. "'") end
+			end
+			local values = {}
+			for i, field in fields do
+				if i <= a.n then values[i] = py.store(a[i])
+				elseif k[field] ~= nil then values[i] = py.store(py.load(k[field]))
+				elseif i > #fields - #defaults then values[i] = defaults[i - (#fields - #defaults)]
+				else fail("TypeError: " .. typeName .. ".__new__() missing a required argument: '" .. field .. "'") end
+			end
+			return make(values)
+		end)
+		info.class = class
+		env.name(class, typeName)
+		py.typeNames[class] = moduleName .. "." .. typeName
+		py.fnAttributes[class] = { _fields = py.newTuple(table.clone(fields)), _make = make_, _field_defaults = fieldDefaults, __module__ = moduleName }
+		return class
+	end)
+
+	return module
+end
