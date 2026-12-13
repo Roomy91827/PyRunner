@@ -182,12 +182,12 @@ end
 function Parser:parseIf()
 	local start = self:next()
 	local branches = {}
-	local test = self:parseExpression()
+	local test = self:parseNamedExpression()
 	table.insert(branches, { test = test, body = self:parseBlock("'if' condition"), line = start.line })
 	local orelse, elseLine = nil, nil
 	while self:isKeyword("elif") do
 		local token = self:next()
-		local condition = self:parseExpression()
+		local condition = self:parseNamedExpression()
 		table.insert(branches, { test = condition, body = self:parseBlock("'elif' condition"), line = token.line })
 	end
 	if self:isKeyword("else") then
@@ -197,26 +197,55 @@ function Parser:parseIf()
 	return AST.node("If", start, { branches = branches, orelse = orelse, elseLine = elseLine })
 end
 
-function Parser:parseWhile()
-	local start = self:next()
-	local test = self:parseExpression()
-	local body = self:parseBlock("'while' condition")
-	if self:isKeyword("else") then
-		self:fail("'else' on loops is not supported")
+-- The optional `else:` block after a for or while loop (nil when there is none).
+function Parser:parseLoopElse()
+	if not self:isKeyword("else") then
+		return nil
 	end
-	return AST.node("While", start, { test = test, body = body })
+	self:next()
+	return self:parseBlock("'else'")
 end
 
--- A comma-separated list of loop variables, optionally parenthesised.
+function Parser:parseWhile()
+	local start = self:next()
+	local test = self:parseNamedExpression()
+	local body = self:parseBlock("'while' condition")
+	local orelse = self:parseLoopElse()
+	return AST.node("While", start, { test = test, body = body, orelse = orelse })
+end
+
+-- One loop variable: a name, attribute, item or nested (a, *b) / [a, b], optionally starred.
+function Parser:parseLoopTarget()
+	local star = self:accept("OP", "*")
+	if not (self:check("NAME") or self:isOp("(") or self:isOp("[")) then
+		self:fail("expected a loop variable name but found " .. describe(self:peek()))
+	end
+	local target = self:parsePrimary()
+	if star then
+		return AST.node("Starred", star, { value = target })
+	end
+	return target
+end
+
+-- A comma-separated list of loop variables, as in `for a, (b, *c) in ...`.
 function Parser:parseLoopTargets()
-	local parenthesised = self:accept("OP", "(")
-	local targets = {}
+	local first = self:peek()
+	local targets, comma = {}, false
 	repeat
-		local token = self:expect("NAME", nil, "a loop variable name")
-		table.insert(targets, AST.node("Name", token, { id = token.value }))
-	until not self:accept("OP", ",") or self:isKeyword("in") or self:isOp(")")
-	if parenthesised then
-		self:expect("OP", ")")
+		table.insert(targets, self:parseLoopTarget())
+		if not self:accept("OP", ",") then
+			break
+		end
+		comma = true
+	until self:isKeyword("in")
+	if not comma and targets[1].kind == "Starred" then
+		self:fail("starred assignment target must be in a list or tuple", first)
+	end
+	local whole = if comma then AST.node("Tuple", first, { elements = targets }) else targets[1]
+	self:checkTarget(whole, first)
+	-- `for a, in x` still unpacks
+	if comma and #targets == 1 then
+		return { whole }
 	end
 	return targets
 end
@@ -227,10 +256,8 @@ function Parser:parseFor()
 	self:expect("KEYWORD", "in")
 	local iterable = self:parseExpressionList()
 	local body = self:parseBlock("'for' header")
-	if self:isKeyword("else") then
-		self:fail("'else' on loops is not supported")
-	end
-	return AST.node("For", start, { targets = targets, iter = iterable, body = body })
+	local orelse = self:parseLoopElse()
+	return AST.node("For", start, { targets = targets, iter = iterable, body = body, orelse = orelse })
 end
 
 -- Parameter list shared by def and lambda. `closer` is ")" or ":".
@@ -403,7 +430,7 @@ end
 function Parser:parseClass()
 	local start = self:next()
 	local name = self:expectName("a class name")
-	local base = nil
+	local bases = {}
 	local keywords = {}
 	if self:accept("OP", "(") then
 		while not self:isOp(")") do
@@ -411,10 +438,8 @@ function Parser:parseClass()
 				local keyword = self:next()
 				self:next()
 				table.insert(keywords, { name = keyword.value, value = self:parseExpression() })
-			elseif base then
-				self:fail("multiple inheritance is not supported")
 			else
-				base = self:parseExpression()
+				table.insert(bases, self:parseExpression())
 			end
 			if not self:accept("OP", ",") then
 				break
@@ -426,7 +451,7 @@ function Parser:parseClass()
 	self.inAsync = false
 	local body = self:parseBlock("class definition")
 	self.inAsync = outerAsync
-	return AST.node("ClassDef", start, { name = name, base = base, keywords = keywords, body = body })
+	return AST.node("ClassDef", start, { name = name, bases = bases, keywords = keywords, body = body })
 end
 
 function Parser:parseTry()
@@ -659,7 +684,7 @@ function Parser:parseSimple()
 			value = value,
 		})
 	elseif self:isOp(":=") then
-		self:fail("':=' is not supported")
+		self:fail("':=' cannot be used as a statement: use '=' or put it in parentheses")
 	end
 	return AST.node("ExprStatement", token, { value = expression })
 end
@@ -691,9 +716,9 @@ function Parser:parseValue()
 end
 
 -- `a, b, c` becomes a Tuple; a single expression is returned unchanged.
-function Parser:parseExpressionList()
+function Parser:parseExpressionList(named)
 	local token = self:peek()
-	local first = self:parseStarOrExpression()
+	local first = self:parseStarOrExpression(named)
 	if not self:isOp(",") then
 		if first.kind == "Starred" then
 			self:fail("'*' unpacking is not supported here", token)
@@ -705,17 +730,37 @@ function Parser:parseExpressionList()
 		if self:atStatementEnd() or self:isOp("=") or self:isOp(":") or self:isOp(")") then
 			break
 		end
-		table.insert(elements, self:parseStarOrExpression())
+		table.insert(elements, self:parseStarOrExpression(named))
 	end
 	return AST.node("Tuple", token, { elements = elements })
 end
 
-function Parser:parseStarOrExpression()
+function Parser:parseStarOrExpression(named)
 	local token = self:peek()
 	if self:accept("OP", "*") then
 		return AST.node("Starred", token, { value = self:parseExpression() })
 	end
+	if named then
+		return self:parseNamedExpression()
+	end
 	return self:parseExpression()
+end
+
+-- `name := value`, allowed only where Python's grammar allows it.
+function Parser:parseNamedExpression()
+	if self:check("NAME") and self:isOp(":=", 1) then
+		local name = self:next()
+		local token = self:next()
+		return AST.node("NamedExpr", token, {
+			target = AST.node("Name", name, { id = name.value }),
+			value = self:parseExpression(),
+		})
+	end
+	local result = self:parseExpression()
+	if self:isOp(":=") then
+		self:fail("':=' can only assign to a plain name")
+	end
+	return result
 end
 
 function Parser:parseExpression()
@@ -962,7 +1007,7 @@ function Parser:parseArguments()
 				end
 
 				local first = self:peek()
-				table.insert(args, self:parseExpression())
+				table.insert(args, self:parseNamedExpression())
 
 				-- sum(x for x in y): a generator expression may be the only argument without brackets
 				if self:atComprehension() then
@@ -991,33 +1036,56 @@ function Parser:parseArguments()
 	end)()
 end
 
+-- One entry inside [], returning the node and whether it is a slice.
+function Parser:parseSubscriptItem()
+	local token = self:peek()
+	if self:accept("OP", "*") then
+		return AST.node("Starred", token, { value = self:parseExpression() }), false
+	end
+	local function bound()
+		if self:isOp(":") or self:isOp("]") or self:isOp(",") then
+			return nil
+		end
+		return self:parseExpression()
+	end
+	local start = nil
+	if not self:isOp(":") then
+		if self:isOp("]") or self:isOp(",") then
+			self:fail("expected an index inside '[]'")
+		end
+		start = self:parseNamedExpression()
+	end
+	if not self:accept("OP", ":") then
+		return start, false
+	end
+	local stop = bound()
+	local step = nil
+	if self:accept("OP", ":") then
+		step = bound()
+	end
+	return AST.node("SliceLiteral", token, { start = start, stop = stop, step = step }), true
+end
+
+-- a[i], a[i:j] and a[i, j:k] (several entries make a tuple key, as in Python).
 function Parser:parseSubscript(object, token)
-	return (function()
-		local function bound()
-			if self:isOp(":") or self:isOp("]") then
-				return nil
+	local first, isSlice = self:parseSubscriptItem()
+	local index = first
+	if self:isOp(",") or first.kind == "Starred" then
+		local elements = { first }
+		while self:accept("OP", ",") do
+			if self:isOp("]") then
+				break
 			end
-			return self:parseExpression()
+			table.insert(elements, (self:parseSubscriptItem()))
 		end
-		local start = bound()
-		if not self:accept("OP", ":") then
-			if not start then
-				self:fail("expected an index inside '[]'")
-			end
-			if self:isOp(",") then
-				self:fail("multiple indices (a[i, j]) are not supported")
-			end
-			self:expect("OP", "]")
-			return AST.node("Index", token, { object = object, index = start })
-		end
-		local stop = bound()
-		local step = nil
-		if self:accept("OP", ":") then
-			step = bound()
-		end
-		self:expect("OP", "]")
-		return AST.node("Slice", token, { object = object, start = start, stop = stop, step = step })
-	end)()
+		index = AST.node("Tuple", token, { elements = elements })
+		isSlice = false
+	end
+	self:expect("OP", "]")
+	if isSlice then
+		return AST.node("Slice", token, { object = object, start = first.start, stop = first.stop, step = first.step })
+	end
+	return AST.node("Index", token, { object = object, index = index })
 end
 
 function Parser:parsePrimary()
@@ -1116,7 +1184,7 @@ function Parser:parseAtom()
 				self:expect("OP", ")")
 				return yielded
 			end
-			local inner = self:parseExpressionList()
+			local inner = self:parseExpressionList(true)
 
 			if self:atComprehension() then
 				local isAsync = self:nextComprehension()
@@ -1150,7 +1218,7 @@ function Parser:parseAtom()
 				return AST.node("List", token, { elements = {} })
 			end
 
-			local element = self:parseStarOrExpression()
+			local element = self:parseStarOrExpression(true)
 
 			if self:atComprehension() then
 				local isAsync = self:nextComprehension()
@@ -1181,7 +1249,7 @@ function Parser:parseAtom()
 				if self:isOp("]") then
 					break
 				end
-				table.insert(elements, self:parseStarOrExpression())
+				table.insert(elements, self:parseStarOrExpression(true))
 			end
 
 			self:expect("OP", "]", "',' or ']'")
@@ -1200,9 +1268,9 @@ function Parser:parseAtom()
 			if self:accept("OP", "**") then
 				table.insert(pairs_, { spread = self:parseExpression() })
 			else
-				local first = self:parseStarOrExpression()
+				local first = self:parseStarOrExpression(true)
 
-				if first.kind ~= "Starred" and self:accept("OP", ":") then
+				if first.kind ~= "Starred" and first.kind ~= "NamedExpr" and self:accept("OP", ":") then
 					local value = self:parseOr()
 
 					if self:atComprehension() then
@@ -1266,9 +1334,9 @@ function Parser:parseAtom()
 				if self:accept("OP", "**") then
 					table.insert(pairs_, { spread = self:parseExpression() })
 				else
-					local key = self:parseStarOrExpression()
+					local key = self:parseStarOrExpression(true)
 
-					if key.kind ~= "Starred" and self:accept("OP", ":") then
+					if key.kind ~= "Starred" and key.kind ~= "NamedExpr" and self:accept("OP", ":") then
 						table.insert(pairs_, {
 							key = key,
 							value = self:parseExpression()
@@ -1295,8 +1363,56 @@ function Parser:parseAtom()
 	self:fail("invalid syntax: expected an expression but found " .. describe(token))
 end
 
+-- Python's compile-time rules for `:=` inside comprehensions.
+local COMPREHENSIONS = { ListComp = true, SetComp = true, DictComp = true, GeneratorExp = true }
+
+local function addNames(target, names)
+	if target.kind == "Name" then
+		names[target.id] = true
+	elseif target.kind == "Starred" then
+		addNames(target.value, names)
+	elseif target.kind == "Tuple" or target.kind == "List" then
+		for _, element in target.elements do
+			addNames(element, names)
+		end
+	end
+end
+
+local function checkNamed(node, inClass, loopVars)
+	local kind = node.kind
+	if kind == "ClassDef" then
+		inClass, loopVars = true, nil
+	elseif kind == "FunctionDef" or kind == "Lambda" then
+		inClass, loopVars = false, nil
+	elseif COMPREHENSIONS[kind] then
+		local function reject(child)
+			if child.kind == "NamedExpr" then
+				AST.fail("SyntaxError", "':=' cannot be used in a comprehension's iterable", child.line, child.col)
+			end
+			AST.children(child, reject)
+		end
+		reject(node.iter)
+		loopVars = if loopVars then table.clone(loopVars) else {}
+		for _, target in node.targets do
+			addNames(target, loopVars)
+		end
+	elseif kind == "NamedExpr" and loopVars then
+		if inClass then
+			AST.fail("SyntaxError", "':=' in a comprehension cannot be used in a class body", node.line, node.col)
+		end
+		if loopVars[node.target.id] then
+			AST.fail("SyntaxError", "':=' cannot rebind the comprehension variable '" .. node.target.id .. "'", node.line, node.col)
+		end
+	end
+	AST.children(node, function(child)
+		checkNamed(child, inClass, loopVars)
+	end)
+end
+
 return {
 	parse = function(tokens)
-		return newParser(tokens):parseModule()
+		local module = newParser(tokens):parseModule()
+		checkNamed(module, false, nil)
+		return module
 	end,
 }
