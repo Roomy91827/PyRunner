@@ -6,6 +6,7 @@ local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 
 local Player = Players.LocalPlayer
+local ServiceConnections = {} -- disconnected by the icon menu's Delete
 local PythonTerminal = script.Parent
 
 ----------------------------------------------------------------
@@ -29,18 +30,19 @@ local Maximize = TabFrame:WaitForChild("Maximize")
 local Minimize = TabFrame:WaitForChild("Minimize")
 local Title = TabFrame:WaitForChild("TextLabel")
 
-local Editor = ConsoleFrame:WaitForChild("Editor")
-local Input = Editor:WaitForChild("Input")
-local Gutter = Editor:WaitForChild("TextLabel")
-local Highlight = Editor:WaitForChild("Highlight")
-local Caret = Input:WaitForChild("Caret")
-local Selection = Editor:WaitForChild("Selection")
+local CodeEditor = require(PythonTerminal:WaitForChild("CodeEditor"))
 
+-- The Studio-built editor is the pattern every tab's editor is cloned from.
+local EditorPrototype = ConsoleFrame:WaitForChild("Editor")
+local InitialCode = EditorPrototype:WaitForChild("Input").Text
+EditorPrototype.Parent = nil
 local OptionsFrame = ConsoleFrame:WaitForChild("OptionsFrame")
 
 local Clear = OptionsFrame:WaitForChild("Clear")
 local ClearOutput = OptionsFrame:WaitForChild("ClearOutput")
 local Run = OptionsFrame:WaitForChild("Run")
+local Split = OptionsFrame:WaitForChild("Split")
+local Folding = require(PythonTerminal:WaitForChild("Folding"))
 local Stop = OptionsFrame:WaitForChild("Stop")
 local Reopen = PythonTerminal:WaitForChild("Reopen")
 local StatusLabel = OptionsFrame:WaitForChild("TextLabel")
@@ -75,6 +77,8 @@ local COLORS = {
 local OutputPrototype = Output:Clone()
 
 local Sessions = {}
+local Panes = {} -- the tabs on screen, left to right
+local MAX_PANES = 3
 local Active = nil
 
 -- Visibility of the output box, 1 = fully shown, 0 = fully hidden.
@@ -118,7 +122,13 @@ local function newSession(Code, ExistingOutput)
 		Frame.Parent = ConsoleFrame
 	end
 
+	local Frame2 = EditorPrototype:Clone()
+	Frame2.AnchorPoint = Vector2.zero
+	Frame2.Visible = false
+	Frame2.Parent = ConsoleFrame
+
 	local Session = {
+		Editor = CodeEditor.new(Frame2, PythonTerminal, Code),
 		Number = Number,
 		Title = "Tab " .. Number,
 
@@ -130,11 +140,10 @@ local function newSession(Code, ExistingOutput)
 		ScrollQueued = false,
 		Dirty = false, -- output arrived while the tab was in the background
 
-		Code = Code,
-		EditorScroll = Vector2.zero,
 		Status = "Ready",
 
 		Current = nil, -- token of the program running in this tab
+		Handles = {}, -- every run of this tab, finished ones included
 		Closed = false,
 	}
 
@@ -230,7 +239,8 @@ local function setStatus(Session, Text)
 end
 
 -- The Studio-built Output frame and the editor's starting code are tab 1.
-Active = newSession(Input.Text, Output)
+Active = newSession(InitialCode, Output)
+Panes[1] = Active
 
 ----------------------------------------------------------------
 -- EXECUTION
@@ -260,6 +270,17 @@ local function StopProgram(Session)
 	refreshTabStates()
 end
 
+-- Ends everything every run of a tab ever started.
+local function KillProgram(Session)
+	StopProgram(Session)
+
+	for _, Handle in Session.Handles do
+		Handle:Kill()
+	end
+
+	table.clear(Session.Handles)
+end
+
 local function RunProgram(Session)
 	Session = Session or Active
 
@@ -276,7 +297,8 @@ local function RunProgram(Session)
 
 	local Started = os.clock()
 
-	local Source = if Session == Active then Input.Text else Session.Code
+	-- Folded blocks are put back before running.
+	local Source = Folding.expand(Session.Editor:GetText())
 
 	local Handle = Interpreter.start(Source, {
 		output = function(Line)
@@ -310,6 +332,7 @@ local function RunProgram(Session)
 	})
 
 	Token.Handle = Handle
+	table.insert(Session.Handles, Handle)
 
 	-- Handle the possibility that execution finishes immediately.
 	if Session.Current ~= Token and Handle then
@@ -330,7 +353,7 @@ Stop.Activated:Connect(function()
 end)
 
 Clear.Activated:Connect(function()
-	Input.Text = ""
+	Active.Editor.Input.Text = ""
 end)
 
 ClearOutput.Activated:Connect(function()
@@ -340,7 +363,7 @@ end)
 -- KEYBOARD SHORTCUTS
 ----------------------------------------------------------------
 
-UserInputService.InputBegan:Connect(function(Key, Processed)
+table.insert(ServiceConnections, UserInputService.InputBegan:Connect(function(Key, Processed)
 	if Processed then
 		return
 	end
@@ -356,222 +379,11 @@ UserInputService.InputBegan:Connect(function(Key, Processed)
 			RunProgram()
 		end
 	end
-end)
+end))
 
 ----------------------------------------------------------------
 -- PYTHON SYNTAX HIGHLIGHTING
 ----------------------------------------------------------------
-
--- Colors follow a dark Python theme (PyCharm Darcula-style).
-local KEYWORD_COLOR = "cc7832" -- orange: keywords, True/False/None
-local BUILTIN_COLOR = "9876aa" -- purple: builtin functions, exceptions
-local STRING_COLOR = "6a8759" -- green: strings (incl. f/r/b prefixes)
-local NUMBER_COLOR = "6897bb" -- blue: int / float / hex / binary literals
-local COMMENT_COLOR = "808080" -- gray: comments
-local DEFINITION_COLOR = "ffc66d" -- gold: names after def / class
-local ROBLOX_COLOR = "4ec9b0" -- teal: exposed Roblox globals
-
-local KEYWORDS = {
-	["and"] = true, ["as"] = true, ["assert"] = true, ["async"] = true, ["await"] = true,
-	["break"] = true, ["class"] = true, ["continue"] = true, ["def"] = true, ["del"] = true,
-	["elif"] = true, ["else"] = true, ["except"] = true, ["finally"] = true, ["for"] = true,
-	["from"] = true, ["global"] = true, ["if"] = true, ["import"] = true, ["in"] = true,
-	["is"] = true, ["lambda"] = true, ["nonlocal"] = true, ["not"] = true, ["or"] = true,
-	["pass"] = true, ["raise"] = true, ["return"] = true, ["try"] = true, ["while"] = true,
-	["with"] = true, ["yield"] = true,
-}
-local CONSTANTS = { True = true, False = true, None = true }
-
-local BUILTINS = {
-	print = true, len = true, range = true, str = true, int = true,
-	float = true, bool = true, dict = true, list = true, tuple = true,
-	isinstance = true, abs = true, sorted = true, min = true, max = true,
-	sum = true, enumerate = true, reversed = true, zip = true, map = true,
-	filter = true, any = true, all = true, round = true, chr = true,
-	ord = true, type = true, repr = true, super = true, iter = true,
-	next = true, input = true, hex = true, bin = true, oct = true,
-}
-
-local EXCEPTIONS = {
-	BaseException = true, Exception = true, ArithmeticError = true,
-	AssertionError = true, AttributeError = true, IndentationError = true,
-	IndexError = true, KeyError = true, KeyboardInterrupt = true,
-	LookupError = true, MemoryError = true, ModuleNotFoundError = true,
-	NameError = true, NotImplementedError = true, OSError = true,
-	OverflowError = true, RecursionError = true, RuntimeError = true,
-	StopIteration = true, SyntaxError = true, SystemExit = true,
-	TimeoutError = true, TypeError = true, UnboundLocalError = true,
-	UnsupportedError = true, ValueError = true, ZeroDivisionError = true,
-	ImportError = true,
-}
-
-local ROBLOX_GLOBALS = {
-	game = true, workspace = true, script = true, Enum = true,
-	Instance = true, task = true, Vector2 = true, Vector3 = true,
-	CFrame = true, Color3 = true, UDim = true, UDim2 = true,
-	TweenInfo = true, Ray = true, NumberRange = true,
-	NumberSequence = true, BrickColor = true,
-}
-
-local function escapeRich(Text)
-	Text = string.gsub(Text, "&", "&amp;")
-	Text = string.gsub(Text, "<", "&lt;")
-	return string.gsub(Text, ">", "&gt;")
-end
-
-local function pushToken(Parts, Text, Color)
-	if Text == "" then
-		return
-	end
-
-	local Escaped = escapeRich(Text)
-
-	if Color then
-		table.insert(Parts, `<font color="#{Color}">{Escaped}</font>`)
-	else
-		table.insert(Parts, Escaped)
-	end
-end
-
--- Finds where a string literal starting at QuotePos ends (index of its
--- closing quote, or the last index of an unterminated literal).
-local function stringFinish(Source, Quote, QuotePos, Size)
-	local Triple = Quote:rep(3)
-
-	if string.sub(Source, QuotePos, QuotePos + 2) == Triple then
-		local Close = string.find(Source, Triple, QuotePos + 3, true)
-		return if Close then Close + 2 else Size
-	end
-
-	local I = QuotePos + 1
-	while I <= Size do
-		local C = string.sub(Source, I, I)
-		if C == "\\" then
-			I += 2
-		elseif C == Quote then
-			return I
-		elseif C == "\n" then
-			return I - 1 -- unterminated: stop at the line break
-		else
-			I += 1
-		end
-	end
-
-	return Size
-end
-
--- Tokenizes Python source and returns RichText for the Highlight label.
-local function highlightPython(Source)
-	local Parts = {}
-	local Pos = 1
-	local Size = #Source
-
-	while Pos <= Size do
-		local Char = string.sub(Source, Pos, Pos)
-
-		if Char == "#" then
-			local Newline = string.find(Source, "\n", Pos, true)
-			local Finish = if Newline then Newline - 1 else Size
-			pushToken(Parts, string.sub(Source, Pos, Finish), COMMENT_COLOR)
-			Pos = Finish + 1
-		else
-			-- A string may carry an f/r/b/u prefix (f"...", rb'...').
-			local Prefix = string.match(Source, "^[fFrRbBuU][fFrRbBuU]?['\"]", Pos)
-
-			if Prefix or Char == '"' or Char == "'" then
-				local QuotePos = if Prefix then Pos + #Prefix - 1 else Pos
-				local Quote = string.sub(Source, QuotePos, QuotePos)
-				local Finish = stringFinish(Source, Quote, QuotePos, Size)
-				pushToken(Parts, string.sub(Source, Pos, Finish), STRING_COLOR)
-				Pos = Finish + 1
-			else
-				local Rest = string.sub(Source, Pos)
-				local Word = string.match(Rest, "^[A-Za-z_][A-Za-z0-9_]*")
-
-				if Word then
-					local Color
-					if KEYWORDS[Word] or CONSTANTS[Word] then
-						Color = KEYWORD_COLOR
-					elseif BUILTINS[Word] or EXCEPTIONS[Word] then
-						Color = BUILTIN_COLOR
-					elseif ROBLOX_GLOBALS[Word] then
-						Color = ROBLOX_COLOR
-					end
-
-					pushToken(Parts, Word, Color)
-					Pos += #Word
-
-					-- The name after def/class is a definition.
-					if Word == "def" or Word == "class" then
-						local Gap, Name = string.match(string.sub(Source, Pos), "^(%s*)([A-Za-z_][A-Za-z0-9_]*)")
-						if Name then
-							pushToken(Parts, Gap)
-							pushToken(Parts, Name, DEFINITION_COLOR)
-							Pos += #Gap + #Name
-						end
-					end
-				else
-					local Number = string.match(Rest, "^0[xX]%x+")
-						or string.match(Rest, "^0[bB][01]+")
-						or string.match(Rest, "^0[oO]%d+")
-
-					if not Number then
-						Number = string.match(Rest, "^%d[%d_]*")
-							or string.match(Rest, "^%.%d[%d_]*")
-
-						if Number then
-							Number ..= (string.match(Rest, "^%.%d[%d_]*", #Number + 1) or "")
-							Number ..= (string.match(Rest, "^[eE][+-]?%d+", #Number + 1) or "")
-						end
-					end
-
-					if Number then
-						pushToken(Parts, Number, NUMBER_COLOR)
-						Pos += #Number
-					else
-						pushToken(Parts, Char)
-						Pos += 1
-					end
-				end
-			end
-		end
-	end
-
-	return table.concat(Parts)
-end
-
-local function RefreshEditor()
-	if string.find(Input.Text, "\t", 1, true) then
-		local Cursor = Input.CursorPosition
-
-		local _, Tabs = string.gsub(
-			string.sub(Input.Text, 1, math.max(Cursor - 1, 0)),
-			"\t",
-			""
-		)
-
-		Input.Text = string.gsub(Input.Text, "\t", "    ")
-
-		if Cursor > 0 then
-			Input.CursorPosition = Cursor + Tabs * 3
-		end
-
-		return
-	end
-
-	local Numbers = {}
-
-	for Index = 1, #string.split(Input.Text, "\n") do
-		Numbers[Index] = Index
-	end
-
-	Gutter.Text = table.concat(Numbers, "\n")
-	Highlight.Text = highlightPython(Input.Text)
-end
-
-Input:GetPropertyChangedSignal("Text"):Connect(RefreshEditor)
-
-RefreshEditor()
 
 ----------------------------------------------------------------
 -- RESPONSIVE LAYOUT AND TEXT SCALING
@@ -609,11 +421,10 @@ local MIN_WINDOW_WIDTH = 520
 local MIN_WINDOW_HEIGHT = 340
 
 -- Reopen button: 5% of the screen, but never smaller than a thumb.
-local REOPEN_SHARE = 0.05
-local MIN_REOPEN_WIDTH = 56
-local MIN_REOPEN_HEIGHT = 34
-local REOPEN_ASPECT = 1.7 -- PS> button width / height
-local REOPEN_TEXT_RATIO = 0.5 -- PS> text height as a share of the button height
+local REOPEN_SHARE = 0.11
+local MIN_REOPEN_HEIGHT = 58
+local MAX_REOPEN_HEIGHT = 96
+local REOPEN_ASPECT = 0.95 -- icon width / height
 
 -- Text. Body text (editor, line numbers, output) follows the window height;
 -- toolbar text follows the height of its row, then shrinks until it fits.
@@ -627,6 +438,7 @@ local NO_LIMIT = Vector2.new(math.huge, math.huge)
 -- ConsoleFrame layout constants (scale values).
 local OPTIONS_HEIGHT = 0.065
 local OUTPUT_FULL_HEIGHT = 0.375
+local PANE_GAP = 0.003 -- divider between split panes
 
 -- Window heights (px) between which the output box gradually collapses.
 local OUTPUT_HIDE_START = 340
@@ -651,6 +463,7 @@ end
 local MeasureLabel = Instance.new("TextLabel")
 MeasureLabel.Name = "MeasureLabel"
 MeasureLabel.BackgroundTransparency = 1
+MeasureLabel.TextTransparency = 1 -- measuring only, never seen
 MeasureLabel.Text = ""
 MeasureLabel.TextWrapped = false
 MeasureLabel.Parent = PythonTerminal
@@ -694,8 +507,7 @@ end
 -- Assigned in the TABS section; lays the tab strip out across the window.
 local layoutTabs = nil
 
--- The PS> button is sized from a single height so it keeps its proportions on
--- every screen, and is never smaller than a thumb or larger than 30% of the screen.
+-- The desktop icon is sized from a single height so it keeps its proportions.
 local function applyReopenLayout()
 	local Screen = PythonTerminal.AbsoluteSize
 
@@ -703,17 +515,16 @@ local function applyReopenLayout()
 		return
 	end
 
-	local Height = math.min(
-		math.max(Screen.Y * REOPEN_SHARE, MIN_REOPEN_HEIGHT),
-		Screen.Y * 0.3
-	)
-
-	local Width = math.min(
-		math.max(Height * REOPEN_ASPECT, MIN_REOPEN_WIDTH),
-		Screen.X * 0.3
-	)
+	local Height = math.clamp(Screen.Y * REOPEN_SHARE, MIN_REOPEN_HEIGHT, MAX_REOPEN_HEIGHT)
+	local Width = Height * REOPEN_ASPECT
 
 	Reopen.Size = UDim2.fromScale(Width / Screen.X, Height / Screen.Y)
+
+	-- Stay on screen if the screen shrank after the icon was dragged.
+	Reopen.Position = UDim2.fromScale(
+		math.clamp(Reopen.Position.X.Scale, 0, math.max(1 - Width / Screen.X, 0)),
+		math.clamp(Reopen.Position.Y.Scale, 0, math.max(1 - Height / Screen.Y, 0))
+	)
 end
 
 -- Size and position of the window, as percentages of the screen. Small or
@@ -803,7 +614,7 @@ local function applyTextScale()
 	-- Title bar and toolbar share one size: the largest that fits every label.
 	local UISize = math.floor(RowHeight * ROW_TEXT_RATIO)
 
-	for _, Button in { Run, Stop, Clear, ClearOutput } do
+	for _, Button in { Run, Stop, Clear, ClearOutput, Split } do
 		UISize = fitTextSize(
 			Button.Text,
 			Button.FontFace,
@@ -835,27 +646,12 @@ local function applyTextScale()
 		innerWidth(StatusLabel, OptionsWidth * StatusLabel.Size.X.Scale)
 	)
 
-	-- The PS> button is fitted to its own box (a 1px border on each side plus
-	-- a little air), so its text never clips whatever the screen size.
-	local ReopenWidth = Screen.X * Reopen.Size.X.Scale
-	local ReopenHeight = Screen.Y * Reopen.Size.Y.Scale
-
-	local ReopenSize = fitTextSize(
-		Reopen.Text,
-		Reopen.Font,
-		math.floor(ReopenHeight * REOPEN_TEXT_RATIO),
-		ReopenWidth - 4
-	)
-
 	local BodySize = math.clamp(
 		math.floor(Window.Y * BODY_TEXT_RATIO + 0.5),
 		MIN_BODY_TEXT,
 		100
 	)
 
-	Input.TextSize = BodySize
-	Gutter.TextSize = BodySize
-	Caret.Size = UDim2.new(0, 2, 0, BodySize)
 
 	Title.TextSize = UISize
 	Minimize.TextSize = UISize
@@ -866,12 +662,12 @@ local function applyTextScale()
 	Stop.TextSize = UISize
 	Clear.TextSize = UISize
 	ClearOutput.TextSize = UISize
+	Split.TextSize = UISize
 	StatusLabel.TextSize = StatusSize
-
-	Reopen.TextSize = ReopenSize
 
 	-- Every tab keeps its output at the same size, visible or not.
 	for _, Session in Sessions do
+		Session.Editor:SetTextSize(BodySize)
 		Session.Template.TextSize = BodySize
 
 		for _, Child in Session.Output:GetChildren() do
@@ -889,6 +685,10 @@ end
 -- OUTPUT_HIDE_END it is hidden entirely and the editor takes over the
 -- freed space. Scaling the window back up restores it. Only the visible
 -- tab's output box is ever shown.
+local function Input_TextSize()
+	return Active and Active.Editor.Input.TextSize or 14
+end
+
 local function applyOutputLayout()
 	local Height = windowPixels().Y
 
@@ -915,7 +715,52 @@ local function applyOutputLayout()
 		end
 	end
 
-	Editor.Size = UDim2.new(1, 0, EditorHeight, 0)
+	-- Visible tabs share the editor area; with more than one, each gets a title strip.
+	local Count = #Panes
+	local StripPixels = if Count > 1 then math.floor(Input_TextSize() + 8) else 0
+	local ConsoleSize = Vector2.new(
+		windowPixels().X * ConsoleFrame.Size.X.Scale,
+		Height * ConsoleFrame.Size.Y.Scale
+	)
+	local Strip = if ConsoleSize.Y > 0 then StripPixels / ConsoleSize.Y else 0
+
+	for _, Session in Sessions do
+		local Slot = table.find(Panes, Session)
+
+		Session.Editor.Frame.Visible = Slot ~= nil
+
+		if Session.Header then
+			Session.Header.Visible = Slot ~= nil and Count > 1
+		end
+
+		if Slot then
+			local Left = (Slot - 1) / Count
+			local Gap = if Slot > 1 then PANE_GAP else 0
+			local Width = 1 / Count - Gap
+
+			Session.Editor.Frame.Position = UDim2.fromScale(Left + Gap, Strip)
+			Session.Editor.Frame.Size = UDim2.fromScale(Width, EditorHeight - Strip)
+
+			if Session.Header then
+				local Focused = Session == Active
+
+				Session.Header.Position = UDim2.fromScale(Left + Gap, 0)
+				Session.Header.Size = UDim2.fromScale(Width, Strip)
+				Session.Header.BackgroundColor3 = if Focused
+					then Color3.fromRGB(0, 122, 204)
+					else Color3.fromRGB(45, 45, 48)
+				Session.Header.Title.Text = " " .. Session.Title
+				Session.Header.Title.TextSize = StripPixels - 8
+				Session.Header.Close.TextSize = StripPixels - 8
+
+				-- A square close button, as a share of the header's width.
+				local CloseShare = StripPixels / math.max(ConsoleSize.X * Width, 1)
+				Session.Header.Close.Size = UDim2.fromScale(CloseShare, 1)
+				Session.Header.Title.Size = UDim2.fromScale(1 - CloseShare, 1)
+			end
+		end
+	end
+
 	OptionsFrame.Position = UDim2.new(0.5, 0, EditorHeight, 0)
 end
 
@@ -943,13 +788,6 @@ end)
 
 refreshLayout()
 
--- Keep the highlight overlay in sync with the Input's rendered text size.
-Input:GetPropertyChangedSignal("TextSize"):Connect(function()
-	Highlight.TextSize = Input.TextSize
-end)
-
-Highlight.TextSize = Input.TextSize
-
 ----------------------------------------------------------------
 -- TABS
 ----------------------------------------------------------------
@@ -965,7 +803,8 @@ local MAX_TABS = 12
 local TAB_MAX_SHARE = 0.22 -- widest a tab may get, as a share of the bar
 local TAB_SELECTED_HEIGHT = 1 -- the selected tab is raised: it fills the bar
 local TAB_IDLE_HEIGHT = 0.86 -- the others sit a little lower
-local TAB_SAMPLE = "PS 12" -- longest title a tab can have
+local TAB_SAMPLE = "Tab 12" -- sizes the tab text; longer names are cut off with "..."
+local MAX_TAB_NAME = 24
 
 local TAB_COLORS = {
 	selected = Color3.fromRGB(240, 240, 240),
@@ -979,6 +818,65 @@ local TAB_COLORS = {
 }
 
 local activateSession, closeSession
+
+-- Takes a tab off the split view; the tab itself stays open.
+local function closePane(Session)
+	local Slot = table.find(Panes, Session)
+
+	if not Slot or #Panes < 2 then
+		return
+	end
+
+	Session.Editor.Input:ReleaseFocus()
+	table.remove(Panes, Slot)
+
+	if Session == Active then
+		activateSession(Panes[math.min(Slot, #Panes)])
+	else
+		refreshLayout()
+	end
+end
+
+local function newPaneHeader(Session)
+	local Header = Instance.new("Frame")
+	Header.Name = "PaneHeader"
+	Header.BorderSizePixel = 0
+	Header.Visible = false
+	Header.ZIndex = 4
+
+	local function part(Name, Text)
+		local Button = Instance.new("TextButton")
+		Button.Name = Name
+		Button.BackgroundTransparency = 1
+		Button.Font = Enum.Font.Code
+		Button.Text = Text
+		Button.TextColor3 = Color3.new(1, 1, 1)
+		Button.TextXAlignment = if Name == "Title" then Enum.TextXAlignment.Left else Enum.TextXAlignment.Center
+		Button.TextTruncate = Enum.TextTruncate.AtEnd
+		Button.ZIndex = 5
+		Button.Parent = Header
+		return Button
+	end
+
+	part("Title", "").Activated:Connect(function()
+		activateSession(Session)
+	end)
+
+	local CloseButton = part("Close", "x")
+	CloseButton.AnchorPoint = Vector2.new(1, 0)
+	CloseButton.Position = UDim2.fromScale(1, 0)
+	CloseButton.Activated:Connect(function()
+		closePane(Session)
+	end)
+
+	Header.Parent = ConsoleFrame
+	Session.Header = Header
+
+	-- Clicking into a pane's code makes it the tab that Run and the output follow.
+	Session.Editor.Input.Focused:Connect(function()
+		activateSession(Session)
+	end)
+end
 
 local function writeBanner(Session)
 	Write("PyRunner", "output", Session)
@@ -1024,6 +922,12 @@ local function beginRenameTab(Session, TitleButton)
 	RenameBox.CursorPosition = #RenameBox.Text + 1
 
 	local Finished = false
+	RenameBox:GetPropertyChangedSignal("Text"):Connect(function()
+		if #RenameBox.Text > MAX_TAB_NAME then
+			RenameBox.Text = string.sub(RenameBox.Text, 1, MAX_TAB_NAME)
+		end
+	end)
+
 	local function finishRename(Save)
 		if Finished then
 			return
@@ -1035,6 +939,8 @@ local function beginRenameTab(Session, TitleButton)
 			if NewTitle and NewTitle ~= "" then
 				Session.Title = NewTitle
 				TitleButton.Text = NewTitle
+				applyOutputLayout()
+
 			end
 		end
 
@@ -1043,12 +949,15 @@ local function beginRenameTab(Session, TitleButton)
 		refreshTabStates()
 	end
 
-	RenameBox.FocusLost:Connect(function(EnterPressed)
-		finishRename(EnterPressed)
+	-- Enter or clicking away keeps the name; Escape cancels.
+	RenameBox.FocusLost:Connect(function(_, Cause)
+		finishRename(not (Cause and Cause.KeyCode == Enum.KeyCode.Escape))
 	end)
 end
 
 local function attachTab(Session)
+	newPaneHeader(Session)
+
 	local Tab = TabTemplate:Clone()
 
 	Tab.Name = "Tab" .. Session.Number
@@ -1190,31 +1099,26 @@ activateSession = function(Session)
 		return
 	end
 
-	if Input:IsFocused() then
-		Input:ReleaseFocus()
-	end
-
-	-- Park the tab that is leaving: its code, scroll position and output stay as they are.
 	local Previous = Active
 
+	-- A tab that is not on screen takes the place of the focused pane.
+	if not table.find(Panes, Session) then
+		local Slot = Previous and table.find(Panes, Previous)
+
+		if Slot then
+			Previous.Editor.Input:ReleaseFocus()
+			Panes[Slot] = Session
+		else
+			table.insert(Panes, Session)
+		end
+	end
+
 	if Previous and not Previous.Closed then
-		Previous.Code = Input.Text
-		Previous.EditorScroll = Editor.CanvasPosition
 		Previous.Output.Visible = false
 	end
 
 	Active = Session
-
-	Input.Text = Session.Code
 	StatusLabel.Text = Session.Status
-
-	Editor.CanvasPosition = Session.EditorScroll
-
-	task.defer(function()
-		if Active == Session then
-			Editor.CanvasPosition = Session.EditorScroll
-		end
-	end)
 
 	applyOutputLayout()
 	refreshTabStates()
@@ -1243,11 +1147,24 @@ closeSession = function(Session)
 		Token.Handle:Stop()
 	end
 
+	KillProgram(Session)
+
 	-- Release everything the tab owned.
 	Session.Closed = true
 	table.remove(Sessions, Index)
 	table.clear(Session.Lines)
 	Session.Output:Destroy()
+	Session.Editor:Destroy()
+
+	if Session.Header then
+		Session.Header:Destroy()
+	end
+
+	local Slot = table.find(Panes, Session)
+
+	if Slot then
+		table.remove(Panes, Slot)
+	end
 
 	if Session.Tab then
 		Session.Tab:Destroy() -- also disconnects its button events
@@ -1266,7 +1183,7 @@ closeSession = function(Session)
 	elseif WasActive then
 		-- The tab that slid into its place, or the new last tab.
 		Active = nil
-		activateSession(Sessions[math.min(Index, #Sessions)])
+		activateSession(Panes[1] or Sessions[math.min(Index, #Sessions)])
 	end
 
 	refreshLayout()
@@ -1285,6 +1202,37 @@ local function openTab()
 
 	refreshLayout()
 end
+
+-- Puts another tab beside the focused one, opening a new tab if all are on screen.
+Split.Activated:Connect(function()
+	if #Panes >= MAX_PANES then
+		Write("Three panes is the most. Close one with its x first.", "status")
+		return
+	end
+
+	local Other = nil
+
+	for _, Session in Sessions do
+		if not table.find(Panes, Session) then
+			Other = Session
+			break
+		end
+	end
+
+	if not Other then
+		if #Sessions >= MAX_TABS then
+			return
+		end
+
+		Other = newSession("")
+		attachTab(Other)
+		writeBanner(Other)
+	end
+
+	table.insert(Panes, table.find(Panes, Active) + 1, Other)
+	activateSession(Other)
+	refreshLayout()
+end)
 
 NewTab.Activated:Connect(function()
 	openTab()
@@ -1307,236 +1255,6 @@ end
 
 refreshTabStates()
 refreshLayout()
-----------------------------------------------------------------
--- CARET INDICATOR
-----------------------------------------------------------------
-
--- Horizontal inset between the Input's left edge and where its text starts.
-local CARET_X_OFFSET = 2
-
-local LastMove = os.clock()
-
-local function updateCaret()
-	local Cursor = Input.CursorPosition
-
-	if Cursor < 1 then
-		-- Not focused: hide the caret entirely.
-		Caret.Visible = false
-		return
-	end
-
-	local Before = string.sub(Input.Text, 1, Cursor - 1)
-
-	-- Find the line the cursor is on and the text before it on that line.
-	local Line = 1
-	local LineStart = 0
-	for Pos in string.gmatch(Before, "()\n") do
-		Line += 1
-		LineStart = Pos
-	end
-
-	local Prefix = string.sub(Before, LineStart + 1)
-
-	local MeasuredX = textWidth(Prefix, Input.FontFace, Input.TextSize)
-
-	local Total = #string.split(Input.Text, "\n")
-	local LineHeightPx = Input.TextSize
-
-	Caret.Position = UDim2.new(
-		0,
-		CARET_X_OFFSET + MeasuredX,
-		0,
-		(Line - 1) * LineHeightPx
-	)
-end
-
-----------------------------------------------------------------
--- SELECTION HIGHLIGHT
-----------------------------------------------------------------
-
-local SELECTION_COLOR = Color3.fromRGB(42, 88, 160)
-local SELECTION_TRANSPARENCY = 0.4
-
-local SelectionFrames = {}
-
-local function getSelectionFrame(Index)
-	local Frame = SelectionFrames[Index]
-
-	if not Frame then
-		Frame = Instance.new("Frame")
-		Frame.Name = "Selection" .. Index
-		Frame.BackgroundColor3 = SELECTION_COLOR
-		Frame.BackgroundTransparency = SELECTION_TRANSPARENCY
-		Frame.BorderSizePixel = 0
-		Frame.ZIndex = 3
-		Frame.Visible = false
-
-		-- Parent to Editor instead of Input.
-		Frame.Parent = Editor
-
-		SelectionFrames[Index] = Frame
-	end
-
-	return Frame
-end
-
-local function measureWidth(Text)
-	if Text == "" then
-		return 0
-	end
-
-	return textWidth(Text, Input.FontFace, Input.TextSize)
-end
-
-local function updateSelection()
-	local Anchor = Input.SelectionStart
-	local Cursor = Input.CursorPosition
-
-	if Anchor < 1 or Cursor < 1 or Anchor == Cursor then
-		for _, Frame in SelectionFrames do
-			Frame.Visible = false
-		end
-		return
-	end
-
-	local Text = Input.Text
-	local First = math.min(Anchor, Cursor)
-	local Last = math.max(Anchor, Cursor)
-
-	local LineStarts = {1}
-
-	for Pos in string.gmatch(Text, "()\n") do
-		table.insert(LineStarts, Pos + 1)
-	end
-
-	local Total = #LineStarts
-	local LineHeightPx = Input.TextSize
-
-	-- Convert Input's screen position into Editor canvas coordinates.
-	local InputOffset =
-		Input.AbsolutePosition
-	- Editor.AbsolutePosition
-		+ Editor.CanvasPosition
-
-	local FrameIndex = 0
-
-	for Line = 1, Total do
-		local LineStart = LineStarts[Line]
-		local LineEnd = if Line < Total
-			then LineStarts[Line + 1] - 2
-			else #Text
-
-		if First <= LineEnd + 1 and Last > LineStart then
-			local SelStart = math.max(First, LineStart)
-			local SelEnd = math.min(Last - 1, LineEnd)
-
-			local Prefix = string.sub(Text, LineStart, SelStart - 1)
-			local Selected = string.sub(Text, SelStart, SelEnd)
-
-			FrameIndex += 1
-
-			local Frame = getSelectionFrame(FrameIndex)
-
-			Frame.Position = UDim2.fromOffset(
-				InputOffset.X + CARET_X_OFFSET + measureWidth(Prefix),
-				InputOffset.Y + (Line - 1) * LineHeightPx
-			)
-
-			Frame.Size = UDim2.fromOffset(
-				math.max(measureWidth(Selected), 2),
-				LineHeightPx
-			)
-
-			Frame.Visible = true
-		end
-	end
-
-	-- Hide unused frames instead of creating duplicates.
-	for Index = FrameIndex + 1, #SelectionFrames do
-		SelectionFrames[Index].Visible = false
-	end
-end
-
-Input:GetPropertyChangedSignal("CursorPosition"):Connect(function()
-	LastMove = os.clock()
-	updateCaret()
-	updateSelection()
-end)
-
-Input:GetPropertyChangedSignal("SelectionStart"):Connect(updateSelection)
-
-Input:GetPropertyChangedSignal("Text"):Connect(function()
-	updateCaret()
-	updateSelection()
-end)
-
-Input:GetPropertyChangedSignal("TextBounds"):Connect(function()
-	updateCaret()
-	updateSelection()
-end)
-
-updateSelection()
-
-Input.FocusLost:Connect(updateSelection)
-
-updateSelection()
-
--- Blink the caret while focused; it stays solid briefly after each move.
-task.spawn(function()
-	while true do
-		task.wait(0.5)
-
-		if Input.CursorPosition < 1 then
-			Caret.Visible = false
-		elseif os.clock() - LastMove > 0.5 then
-			-- Idle: blink on/off.
-			Caret.Visible = not Caret.Visible
-		else
-			-- Just moved: keep it solid.
-			Caret.Visible = true
-		end
-	end
-end)
-
-updateCaret()
-
-----------------------------------------------------------------
--- CURSOR AUTO-SCROLL
-----------------------------------------------------------------
-
-Input:GetPropertyChangedSignal("CursorPosition"):Connect(function()
-	if Input.CursorPosition < 1 then
-		return
-	end
-
-	local Before = #string.split(
-		string.sub(Input.Text, 1, Input.CursorPosition - 1),
-		"\n"
-	)
-
-	local Total = #string.split(Input.Text, "\n")
-
-	local Height = Input.TextBounds.Y / math.max(Total, 1)
-
-	local Top = (Before - 1) * Height
-	local View = Editor.AbsoluteWindowSize.Y
-	local Y = Editor.CanvasPosition.Y
-
-	if Top < Y then
-		Editor.CanvasPosition = Vector2.new(
-			Editor.CanvasPosition.X,
-			Top
-		)
-
-	elseif Top + Height > Y + View then
-		Editor.CanvasPosition = Vector2.new(
-			Editor.CanvasPosition.X,
-			Top + Height - View
-		)
-	end
-end)
-
-
 ----------------------------------------------------------------
 -- WINDOW CONTROLS
 ----------------------------------------------------------------
@@ -1575,53 +1293,280 @@ Close.Activated:Connect(function()
 	closeWindow()
 end)
 
--- PS> button: classic PowerShell blue with a thin silver edge. It looks
--- raised normally, brighter under the pointer and sunk while pressed.
-local REOPEN_COLORS = {
-	normal = Color3.fromRGB(1, 36, 86),
-	hover = Color3.fromRGB(16, 58, 124),
-	pressed = Color3.fromRGB(0, 24, 62),
-}
+-- The reopen button behaves like a desktop .exe: click to select, double
+-- click (or double tap) to open, hold and move to drag it anywhere.
+local DOUBLE_CLICK_TIME = 0.45
+local DRAG_THRESHOLD = 6 -- px of movement before a press counts as a drag
 
-local EDGE_RAISED = Color3.fromRGB(192, 192, 192)
-local EDGE_PRESSED = Color3.fromRGB(96, 96, 96)
+local IconPress = nil -- { Input, Start, Position, Moved }
+local IconSelected = false
+local IconHovered = false
+local LastIconClick = 0
 
-local ReopenEdge = Reopen:FindFirstChildOfClass("UIStroke")
-
-local function paintReopen(State)
-	Reopen.BackgroundColor3 = REOPEN_COLORS[State]
-
-	if ReopenEdge then
-		ReopenEdge.Color = if State == "pressed" then EDGE_PRESSED else EDGE_RAISED
-	end
+local function paintReopen()
+	Reopen.BackgroundTransparency = if IconSelected then 0.55 elseif IconHovered then 0.75 else 1
 end
 
-Reopen.MouseEnter:Connect(function()
-	paintReopen("hover")
-end)
-
-Reopen.MouseLeave:Connect(function()
-	paintReopen("normal")
-end)
-
-Reopen.MouseButton1Down:Connect(function()
-	paintReopen("pressed")
-end)
-
-Reopen.MouseButton1Up:Connect(function()
-	paintReopen("hover")
-end)
-
-Reopen.Activated:Connect(function()
-	paintReopen("normal")
+local function openWindow()
+	IconSelected = false
+	IconHovered = false
+	LastIconClick = 0
+	paintReopen()
 
 	MainFrame.Visible = true
 	Reopen.Visible = false
 
 	refreshLayout()
+end
+
+Reopen.MouseEnter:Connect(function()
+	IconHovered = true
+	paintReopen()
 end)
 
-paintReopen("normal")
+Reopen.MouseLeave:Connect(function()
+	IconHovered = false
+	paintReopen()
+end)
+
+Reopen.InputBegan:Connect(function(InputObject)
+	if InputObject.UserInputType ~= Enum.UserInputType.MouseButton1
+		and InputObject.UserInputType ~= Enum.UserInputType.Touch then
+		return
+	end
+
+	IconSelected = true
+	paintReopen()
+
+	IconPress = {
+		Input = InputObject,
+		Start = Vector2.new(InputObject.Position.X, InputObject.Position.Y),
+		Position = Vector2.new(Reopen.Position.X.Scale, Reopen.Position.Y.Scale),
+		Moved = false,
+	}
+end)
+
+table.insert(ServiceConnections, UserInputService.InputChanged:Connect(function(InputObject)
+	if not IconPress then
+		return
+	end
+
+	if IconPress.Input.UserInputType == Enum.UserInputType.Touch then
+		if InputObject ~= IconPress.Input then
+			return
+		end
+	elseif InputObject.UserInputType ~= Enum.UserInputType.MouseMovement then
+		return
+	elseif not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+		IconPress = nil
+		return
+	end
+
+	local Delta = Vector2.new(InputObject.Position.X, InputObject.Position.Y) - IconPress.Start
+
+	if not IconPress.Moved and Delta.Magnitude < DRAG_THRESHOLD then
+		return
+	end
+
+	IconPress.Moved = true
+
+	local Screen = PythonTerminal.AbsoluteSize
+	local Size = Reopen.Size
+
+	Reopen.Position = UDim2.fromScale(
+		math.clamp(IconPress.Position.X + Delta.X / Screen.X, 0, math.max(1 - Size.X.Scale, 0)),
+		math.clamp(IconPress.Position.Y + Delta.Y / Screen.Y, 0, math.max(1 - Size.Y.Scale, 0))
+	)
+end))
+
+table.insert(ServiceConnections, UserInputService.InputEnded:Connect(function(InputObject)
+	if not IconPress then
+		return
+	end
+
+	local Touch = IconPress.Input.UserInputType == Enum.UserInputType.Touch
+
+	if (Touch and InputObject ~= IconPress.Input)
+		or (not Touch and InputObject.UserInputType ~= Enum.UserInputType.MouseButton1) then
+		return
+	end
+
+	local Moved = IconPress.Moved
+	IconPress = nil
+
+	if Moved then
+		LastIconClick = 0
+	elseif os.clock() - LastIconClick <= DOUBLE_CLICK_TIME then
+		openWindow()
+	else
+		LastIconClick = os.clock()
+	end
+end))
+
+-- Clicking anywhere else deselects the icon.
+table.insert(ServiceConnections, UserInputService.InputBegan:Connect(function(InputObject)
+	if IconSelected and not IconHovered
+		and InputObject.UserInputType == Enum.UserInputType.MouseButton1 then
+		IconSelected = false
+		paintReopen()
+	end
+end))
+
+paintReopen()
+----------------------------------------------------------------
+-- ICON MENU (right click)
+----------------------------------------------------------------
+
+do
+	local Menu = Instance.new("Frame")
+	Menu.Name = "IconMenu"
+	Menu.Visible = false
+	Menu.Active = true
+	Menu.BackgroundColor3 = Color3.fromRGB(242, 242, 242)
+	Menu.BorderColor3 = Color3.fromRGB(160, 160, 160)
+	Menu.Size = UDim2.fromOffset(170, 4 * 26 + 6)
+	Menu.ZIndex = 20
+	Menu.Parent = PythonTerminal
+
+	local Hovered = false
+	local Armed = false -- Delete has been pressed once
+	local DeleteItem
+
+	Menu.MouseEnter:Connect(function()
+		Hovered = true
+	end)
+
+	Menu.MouseLeave:Connect(function()
+		Hovered = false
+	end)
+
+	local function hide()
+		Menu.Visible = false
+		Hovered = false
+		Armed = false
+		DeleteItem.Text = "   Delete"
+	end
+
+	local function addItem(Order, Text, Action)
+		local Item = Instance.new("TextButton")
+		Item.Name = Text
+		Item.AutoButtonColor = false
+		Item.BackgroundColor3 = Color3.fromRGB(145, 201, 247)
+		Item.BackgroundTransparency = 1
+		Item.BorderSizePixel = 0
+		Item.Position = UDim2.fromOffset(0, 3 + (Order - 1) * 26)
+		Item.Size = UDim2.new(1, 0, 0, 26)
+		Item.Font = Enum.Font.SourceSans
+		Item.TextSize = 17
+		Item.TextColor3 = Color3.new(0, 0, 0)
+		Item.TextXAlignment = Enum.TextXAlignment.Left
+		Item.Text = "   " .. Text
+		Item.ZIndex = 21
+		Item.Parent = Menu
+
+		Item.MouseEnter:Connect(function()
+			Item.BackgroundTransparency = 0.4
+		end)
+
+		Item.MouseLeave:Connect(function()
+			Item.BackgroundTransparency = 1
+		end)
+
+		Item.Activated:Connect(Action)
+
+		return Item
+	end
+
+	addItem(1, "Open", function()
+		hide()
+		openWindow()
+	end)
+
+	addItem(2, "Run all", function()
+		hide()
+
+		for _, Session in Sessions do
+			local Code = Session.Editor:GetText()
+
+			if string.find(Code, "%S") then
+				RunProgram(Session)
+			end
+		end
+	end)
+
+	addItem(3, "Stop all", function()
+		hide()
+
+		for _, Session in Sessions do
+			KillProgram(Session)
+			setStatus(Session, "Stopped")
+		end
+
+		refreshTabStates()
+	end)
+
+	-- Pressed twice, because it throws away every tab's code.
+	DeleteItem = addItem(4, "Delete", function()
+		if not Armed then
+			Armed = true
+			DeleteItem.Text = "   Confirm delete?"
+			return
+		end
+
+		for _, Session in Sessions do
+			KillProgram(Session)
+			Session.Closed = true
+			Session.Editor:Destroy()
+		end
+
+		for _, Connection in ServiceConnections do
+			Connection:Disconnect()
+		end
+
+		PythonTerminal:Destroy() -- takes this script and every GUI connection with it
+	end)
+
+	Reopen.MouseButton2Click:Connect(function()
+		local Screen = PythonTerminal.AbsoluteSize
+		local Size = Menu.AbsoluteSize
+		local Corner = Reopen.AbsolutePosition - PythonTerminal.AbsolutePosition
+		local Left = Corner.X + Reopen.AbsoluteSize.X
+
+		-- Flip to the other side of the icon rather than leave the screen.
+		if Left + Size.X > Screen.X then
+			Left = Corner.X - Size.X
+		end
+
+		hide()
+		Menu.Position = UDim2.fromOffset(
+			math.max(Left, 0),
+			math.clamp(Corner.Y, 0, math.max(Screen.Y - Size.Y, 0))
+		)
+		Menu.Visible = true
+
+		IconSelected = true
+		paintReopen()
+	end)
+
+	-- A click anywhere else, or hiding the icon, dismisses the menu.
+	table.insert(ServiceConnections, UserInputService.InputBegan:Connect(function(InputObject)
+		local Type = InputObject.UserInputType
+
+		if Menu.Visible and not Hovered
+			and (Type == Enum.UserInputType.MouseButton1 or Type == Enum.UserInputType.Touch) then
+			hide()
+		end
+	end))
+
+	Reopen:GetPropertyChangedSignal("Visible"):Connect(function()
+		if not Reopen.Visible then
+			hide()
+		end
+	end)
+
+	Reopen:GetPropertyChangedSignal("Position"):Connect(hide)
+end
+
 ----------------------------------------------------------------
 -- WINDOW DRAGGING
 ----------------------------------------------------------------
@@ -1684,7 +1629,7 @@ TabFrame.InputBegan:Connect(function(InputObject)
 	}
 end)
 
-UserInputService.InputChanged:Connect(function(InputObject)
+table.insert(ServiceConnections, UserInputService.InputChanged:Connect(function(InputObject)
 	if not Dragging then
 		return
 	end
@@ -1715,13 +1660,13 @@ UserInputService.InputChanged:Connect(function(InputObject)
 
 	WindowPosition = UDim2.fromScale(Left, Top)
 	MainFrame.Position = WindowPosition
-end)
+end))
 
-UserInputService.InputEnded:Connect(function(InputObject)
+table.insert(ServiceConnections, UserInputService.InputEnded:Connect(function(InputObject)
 	if Dragging and isEndFor(Dragging, InputObject) then
 		Dragging = nil
 	end
-end)
+end))
 ----------------------------------------------------------------
 -- WINDOW RESIZING
 ----------------------------------------------------------------
@@ -1835,7 +1780,7 @@ for _, Entry in ResizeHandles do
 	end)
 end
 
-UserInputService.InputChanged:Connect(function(InputObject)
+table.insert(ServiceConnections, UserInputService.InputChanged:Connect(function(InputObject)
 	if not Resizing then
 		return
 	end
@@ -1886,14 +1831,14 @@ UserInputService.InputChanged:Connect(function(InputObject)
 	WindowPosition = UDim2.fromScale(Left, Top)
 
 	refreshLayout()
-end)
+end))
 
-UserInputService.InputEnded:Connect(function(InputObject)
+table.insert(ServiceConnections, UserInputService.InputEnded:Connect(function(InputObject)
 	if Resizing and isEndFor(Resizing, InputObject) then
 		Resizing = nil
 		hideEdgeStrips()
 	end
-end)
+end))
 ----------------------------------------------------------------
 -- INITIALIZATION
 ----------------------------------------------------------------
@@ -1901,55 +1846,5 @@ end)
 StatusLabel.Text = Active.Status
 
 writeBanner(Active)
-
--- The test scripts below report to the tab that was open when the game started.
-local Boot = Active
-
-local Translator = require(TranslationModule)
-local PythonScripts = TranslationModule:WaitForChild("PythonScripts")
-
-for _, TestScript in ipairs(PythonScripts:GetChildren()) do
-	if not TestScript:IsA("ModuleScript") then
-		continue
-	end
-
-	local Success, Source = pcall(require, TestScript)
-
-	if not Success then
-		Write(TestScript.Name .. " failed to load: " .. tostring(Source), "error", Boot)
-		continue
-	end
-
-	if type(Source) ~= "string" then
-		Write(TestScript.Name .. " must return a Python source string.", "error", Boot)
-		continue
-	end
-
-	Write("Running " .. TestScript.Name .. "...", "status", Boot)
-
-	local Started = os.clock()
-
-	local RunSuccess, Handle = pcall(function()
-		return Interpreter.start(Source, {
-			output = function(Line)
-				Write(Line, "output", Boot)
-			end,
-
-			onDone = function(Completed, Message)
-				if Completed then
-					Write(TestScript.Name .. " completed in " .. string.format("%.2f", os.clock() - Started) .. "s", "success", Boot)
-				else
-					Write(TestScript.Name .. " failed: " .. tostring(Message), "error", Boot)
-					print(TestScript.Name .. " failed: " .. tostring(Message))
-				end
-			end,
-		})
-	end)
-
-	if not RunSuccess then
-		Write(TestScript.Name .. " failed: " .. tostring(Handle), "error", Boot)
-		print(TestScript.Name .. " failed: " .. tostring(Handle))
-	end
-end
 
 ----------------------------------------------------------------
