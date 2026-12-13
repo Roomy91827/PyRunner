@@ -1,0 +1,603 @@
+-- json: Python's json module (dumps, loads, JSONEncoder, JSONDecoder). Hand-written so that int and
+-- float stay distinct, dictionaries keep their order and errors read like CPython's.
+-- The interpreter passes `env`: { py, Numbers, fail, typeName, str, call, decodeError, maxItems,
+-- maxText, newClass, method, construct, getAttr, setAttr }.
+
+local MAX_DEPTH = 10000 -- the encoder uses its own stack; this keeps the recursive decoder safe
+
+local ESCAPES = { ['"'] = '\\"', ["\\"] = "\\\\", ["\b"] = "\\b", ["\f"] = "\\f", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
+local UNESCAPES = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
+
+local ENCODER_OPTIONS = { "skipkeys", "ensure_ascii", "check_circular", "allow_nan", "sort_keys", "indent", "separators", "default" }
+local DECODER_OPTIONS = { "object_hook", "parse_float", "parse_int", "parse_constant", "strict", "object_pairs_hook" }
+
+local function nameSet(names)
+	local result = {}
+	for _, name in names do result[name] = true end
+	return result
+end
+local ENCODER_SET, DECODER_SET = nameSet(ENCODER_OPTIONS), nameSet(DECODER_OPTIONS)
+
+local function checkKeywords(env, name, kw, allowed)
+	for key in kw do
+		if not allowed[key] then
+			env.fail("TypeError: " .. name .. "() got an unexpected keyword argument '" .. key .. "'")
+		end
+	end
+end
+
+local function checkCount(env, name, args, count)
+	if args.n ~= count then
+		env.fail("TypeError: " .. name .. "() takes " .. count .. " positional argument" .. (if count == 1 then "" else "s")
+			.. " but " .. args.n .. " were given")
+	end
+end
+
+---------------------------------------------------------------- encoding
+
+local function escapeUnit(code)
+	return string.format("\\u%04x", code)
+end
+
+local function quote(text, ensureAscii)
+	local result = string.gsub(text, '[%z\1-\31\\"]', function(c)
+		return ESCAPES[c] or escapeUnit(string.byte(c))
+	end)
+	if ensureAscii then
+		if utf8.len(result) then
+			result = string.gsub(result, "[\194-\244][\128-\191]+", function(character)
+				local code = utf8.codepoint(character)
+				if code < 0x10000 then return escapeUnit(code) end
+				code -= 0x10000 -- UTF-16 surrogate pair
+				return escapeUnit(0xD800 + code // 0x400) .. escapeUnit(0xDC00 + code % 0x400)
+			end)
+		else
+			result = string.gsub(result, "[\128-\255]", function(c) return escapeUnit(string.byte(c)) end)
+		end
+	end
+	return '"' .. result .. '"'
+end
+
+-- `get(name)` returns the value of an encoder option, or nil for None / not given.
+-- Returns a function giving the next chunk of output (nil when finished), split where CPython's
+-- iterencode splits it. It keeps its own stack, so nesting is not limited by Luau recursion.
+local function chunker(env, root, get)
+	local py, Numbers, fail = env.py, env.Numbers, env.fail
+	-- The runtime does not export its metatables, so take them from real values.
+	local ListMeta = getmetatable(py.newList({}))
+	local TupleMeta = getmetatable(py.newTuple({}))
+	local DictMeta = getmetatable(py.newDict({}))
+
+	local function flag(name, fallback)
+		local value = get(name)
+		if value == nil then return fallback end
+		return py.truthy(value)
+	end
+
+	local ensureAscii = flag("ensure_ascii", true)
+	local checkCircular = flag("check_circular", true)
+	local sortKeys = flag("sort_keys", false)
+	local skipKeys = flag("skipkeys", false)
+	local allowNan = flag("allow_nan", true)
+	local default = get("default")
+
+	local function tooLarge()
+		fail("MemoryError: result is too large", true)
+	end
+
+	local indent = get("indent")
+	if indent ~= nil and type(indent) ~= "string" then
+		if type(indent) ~= "boolean" then
+			if not Numbers.isNumeric(indent) then fail("TypeError: indent must be an int, str or None") end
+			if Numbers.isFloat(indent) then fail("TypeError: can't multiply sequence by non-int of type 'float'") end
+		end
+		local width = Numbers.toNumber(indent)
+		if width >= 2 ^ 63 or width < -2 ^ 63 then fail("OverflowError: cannot fit 'int' into an index-sized integer") end
+		width = math.max(0, width)
+		if width > env.maxText then tooLarge() end
+		indent = string.rep(" ", width)
+	end
+
+	local itemSeparator, keySeparator = if indent then "," else ", ", ": "
+	local separators = get("separators")
+	if separators ~= nil then
+		if type(separators) ~= "table" or #separators ~= 2 or type(separators[1]) ~= "string" or type(separators[2]) ~= "string" then
+			fail("TypeError: separators must be a tuple of two strings")
+		end
+		itemSeparator, keySeparator = separators[1], separators[2]
+	end
+
+	local function newline(level)
+		if #indent * level > env.maxText then tooLarge() end
+		return "\n" .. string.rep(indent, level)
+	end
+
+	local function number(value)
+		if Numbers.isFloat(value) then
+			local n = Numbers.toNumber(value)
+			if n ~= n or n == math.huge or n == -math.huge then
+				if not allowNan then fail("ValueError: Out of range float values are not JSON compliant") end
+				return if n ~= n then "NaN" elseif n > 0 then "Infinity" else "-Infinity"
+			end
+		end
+		return env.str(value)
+	end
+
+	-- The text of a value that is not a container, or nil.
+	local function scalar(value)
+		if value == nil or value == py.NONE then return "null" end
+		if type(value) == "boolean" then return if value then "true" else "false" end
+		if type(value) == "string" then return quote(value, ensureAscii) end
+		if Numbers.isNumeric(value) then return number(value) end
+		return nil
+	end
+
+	-- The JSON object key for a Python key, or nil when it is skipped.
+	local function keyText(key)
+		if type(key) == "string" then return key end
+		if key == nil then return "null" end
+		if type(key) == "boolean" then return if key then "true" else "false" end
+		if Numbers.isNumeric(key) then return number(key) end
+		if skipKeys then return nil end
+		fail("TypeError: keys must be str, int, float, bool or None, not " .. env.typeName(key))
+		return nil
+	end
+
+	-- What is left to do, last entry first: a string is a chunk, a function adds more work.
+	local work = {}
+	local function push(item) table.insert(work, item) end
+
+	local active = {} -- containers being written, to detect cycles
+	local function enter(value)
+		if not checkCircular then return end
+		if active[value] then fail("ValueError: Circular reference detected") end
+		active[value] = true
+	end
+	local function leave(value)
+		return function() active[value] = nil end
+	end
+
+	local expand
+
+	local function array(value, level, depth)
+		if value[1] == nil then push("[]") return end
+		enter(value)
+		local inner = level + 1
+		local opening = if indent then "[" .. newline(inner) else "["
+		local separator = if indent then itemSeparator .. newline(inner) else itemSeparator
+		local function element(i)
+			return function()
+				local item = value[i]
+				if item == nil then
+					push(leave(value))
+					push("]")
+					if indent then push(newline(level)) end
+					return
+				end
+				push(element(i + 1))
+				item = py.load(item)
+				local prefix = if i == 1 then opening else separator
+				local text = scalar(item)
+				if text then
+					push(prefix .. text)
+				else
+					push(expand(item, inner, depth + 1))
+					push(prefix)
+				end
+			end
+		end
+		push(element(1))
+	end
+
+	local function object(value, level, depth)
+		local keys = py.dictKeys(value)
+		if #keys == 0 then push("{}") return end
+		enter(value)
+		for i = 1, #keys do
+			keys[i] = { key = py.load(keys[i]) }
+		end
+		if sortKeys then
+			local strings, numbers = 0, 0
+			for _, item in keys do
+				if type(item.key) == "string" then strings += 1
+				elseif item.key ~= nil and Numbers.isNumeric(item.key) then numbers += 1 end
+			end
+			if #keys > 1 and strings ~= #keys and numbers ~= #keys then
+				fail("TypeError: sort_keys needs keys that are all str or all numbers")
+			end
+			table.sort(keys, function(a, b)
+				if strings == #keys then return a.key < b.key end
+				return Numbers.compare(a.key, b.key) == -1
+			end)
+		end
+		local inner = level + 1
+		local separator = if indent then itemSeparator .. newline(inner) else itemSeparator
+		local written = 0
+		local function member(i)
+			return function()
+				local item, text = keys[i], nil
+				while item do
+					text = keyText(item.key)
+					if text then break end
+					i += 1
+					item = keys[i]
+				end
+				if not item then
+					push(leave(value))
+					push("}")
+					if indent and written > 0 then push(newline(level)) end
+					return
+				end
+				written += 1
+				push(member(i + 1))
+				local child = py.load(py.dictGet(value, item.key))
+				push(scalar(child) or expand(child, inner, depth + 1))
+				push(keySeparator)
+				push(quote(text, ensureAscii))
+				if written > 1 then
+					push(separator)
+				elseif indent then
+					push(newline(inner))
+				end
+			end
+		end
+		push(member(1))
+		push("{")
+	end
+
+	-- Work that writes a container or an object handled by default().
+	function expand(value, level, depth)
+		return function()
+			if depth > MAX_DEPTH then fail("RecursionError: maximum recursion depth exceeded") end
+			local meta = type(value) == "table" and getmetatable(value)
+			local isArray = meta == ListMeta or meta == TupleMeta
+				or (type(value) == "table" and meta == nil and rawget(value, 1) ~= nil)
+			-- plain tables are dictionaries too (Roblox returns them); interpreter objects are not
+			local isObject = meta == DictMeta or (type(value) == "table" and meta == nil and not isArray
+				and not rawget(value, "__isclass") and not rawget(value, "__ismodule") and not rawget(value, "__issuper"))
+			if isArray then
+				array(value, level, depth)
+			elseif isObject then
+				object(value, level, depth)
+			else
+				if default == nil then
+					fail("TypeError: Object of type " .. env.typeName(value) .. " is not JSON serializable")
+				end
+				enter(value)
+				local result = env.call(default, value)
+				push(leave(value))
+				push(scalar(result) or expand(result, level, depth + 1))
+			end
+		end
+	end
+
+	push(scalar(root) or expand(root, 0, 0))
+
+	local size, broken = 0, false
+	return function()
+		if broken then return nil end
+		broken = true -- stays set if an error leaves this function, ending the iteration
+		while true do
+			local item = table.remove(work)
+			if item == nil then return nil end
+			if type(item) == "string" then
+				size += #item
+				if size > env.maxText then tooLarge() end
+				broken = false
+				return item
+			end
+			item()
+		end
+	end
+end
+
+local function serialize(env, root, get)
+	local nextChunk, out = chunker(env, root, get), {}
+	for chunk in nextChunk do table.insert(out, chunk) end
+	return table.concat(out)
+end
+
+---------------------------------------------------------------- decoding
+
+-- Parses one document. `get(name)` returns a decoder option. With `start` (a character index)
+-- it behaves like raw_decode and also returns where the value ended.
+local function deserialize(env, text, get, start)
+	local py, Numbers, fail = env.py, env.Numbers, env.fail
+	if type(text) ~= "string" then
+		fail("TypeError: the JSON object must be str, not " .. env.typeName(text))
+	end
+	local objectHook, pairsHook = get("object_hook"), get("object_pairs_hook")
+	local parseInt, parseFloat, parseConstant = get("parse_int"), get("parse_float"), get("parse_constant")
+	local strict = get("strict")
+	strict = strict == nil or py.truthy(strict)
+	local stringStops = if strict then '[%z\1-\31\\"]' else '[\\"]'
+	local position, count = 1, 0
+
+	-- Python reports character offsets, not byte offsets.
+	local function problem(message, at)
+		local before = string.sub(text, 1, at - 1)
+		local offset = utf8.len(before) or #before
+		local _, newlines = string.gsub(before, "\n", "")
+		local lastLine = string.match(before, "[^\n]*$")
+		env.decodeError(message, text, offset, newlines + 1, (utf8.len(lastLine) or #lastLine) + 1)
+	end
+
+	local function skip()
+		position = select(2, string.find(text, "^[ \t\n\r]*", position)) + 1
+	end
+
+	local function hex(at)
+		local digits = string.match(text, "^%x%x%x%x", at)
+		if not digits then problem("Invalid \\uXXXX escape", at - 1) end
+		return tonumber(digits, 16)
+	end
+
+	local function parseString()
+		local opening = position
+		position += 1
+		local pieces = {}
+		while true do
+			local at = string.find(text, stringStops, position)
+			if not at then problem("Unterminated string starting at", opening) end
+			table.insert(pieces, string.sub(text, position, at - 1))
+			local c = string.sub(text, at, at)
+			if c == '"' then
+				position = at + 1
+				return table.concat(pieces)
+			elseif c ~= "\\" then
+				problem("Invalid control character at", at)
+			end
+			local escape = string.sub(text, at + 1, at + 1)
+			if escape == "u" then
+				local code = hex(at + 2)
+				position = at + 6
+				if code >= 0xD800 and code < 0xDC00 and string.sub(text, position, position + 1) == "\\u" then
+					local low = hex(position + 2)
+					if low >= 0xDC00 and low < 0xE000 then
+						code = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00)
+						position += 6
+					end
+				end
+				table.insert(pieces, utf8.char(code))
+			elseif UNESCAPES[escape] then
+				table.insert(pieces, UNESCAPES[escape])
+				position = at + 2
+			else
+				problem("Invalid \\escape", at)
+			end
+		end
+	end
+
+	local function parseNumber()
+		local first, last = string.find(text, "^%-?%d+", position)
+		if not first then return false end
+		-- no leading zeros: "01" is the number 0 followed by extra data
+		local zero = select(2, string.find(text, "^%-?0", position))
+		if zero then last = zero end
+		local integerEnd = last
+		last = select(2, string.find(text, "^%.%d+", last + 1)) or last
+		last = select(2, string.find(text, "^[eE][%+%-]?%d+", last + 1)) or last
+		local literal = string.sub(text, position, last)
+		position = last + 1
+		if last == integerEnd then
+			if parseInt ~= nil then return true, env.call(parseInt, literal) end
+			if #literal > 4300 then fail("ValueError: integer string is too long to convert") end
+			return true, Numbers.parseInt(literal)
+		end
+		if parseFloat ~= nil then return true, env.call(parseFloat, literal) end
+		return true, Numbers.float(tonumber(literal))
+	end
+
+	-- { word, value, goes through parse_constant }. A nil value is Python's None.
+	local CONSTANTS = {
+		{ "null", nil }, { "true", true }, { "false", false },
+		{ "NaN", Numbers.float(0 / 0), true }, { "Infinity", Numbers.float(math.huge), true },
+		{ "-Infinity", Numbers.float(-math.huge), true },
+	}
+
+	local function parseValue(depth)
+		if depth > MAX_DEPTH then fail("RecursionError: maximum recursion depth exceeded") end
+		count += 1
+		if count > env.maxItems then fail("MemoryError: result is too large", true) end
+		local c = string.sub(text, position, position)
+
+		if c == '"' then
+			return parseString()
+		elseif c == "{" then
+			local members = {}
+			position += 1
+			skip()
+			if string.sub(text, position, position) ~= "}" then
+				while true do
+					if string.sub(text, position, position) ~= '"' then
+						problem("Expecting property name enclosed in double quotes", position)
+					end
+					local key = parseString()
+					skip()
+					if string.sub(text, position, position) ~= ":" then problem("Expecting ':' delimiter", position) end
+					position += 1
+					skip()
+					table.insert(members, { key, py.store(parseValue(depth + 1)) })
+					skip()
+					local separator = string.sub(text, position, position)
+					if separator == "}" then break end
+					if separator ~= "," then problem("Expecting ',' delimiter", position) end
+					local comma = position
+					position += 1
+					skip()
+					if string.sub(text, position, position) == "}" then problem("Illegal trailing comma before end of object", comma) end
+				end
+			end
+			position += 1
+			-- object_pairs_hook wins over object_hook and sees duplicate keys.
+			if pairsHook ~= nil then
+				local list = {}
+				for i, member in members do list[i] = py.newTuple({ member[1], member[2] }) end
+				return env.call(pairsHook, py.newList(list))
+			end
+			local result = py.newDict({})
+			for _, member in members do py.dictSet(result, member[1], py.load(member[2])) end
+			if objectHook ~= nil then return env.call(objectHook, result) end
+			return result
+		elseif c == "[" then
+			local items, n = {}, 0
+			position += 1
+			skip()
+			if string.sub(text, position, position) ~= "]" then
+				while true do
+					n += 1
+					items[n] = py.store(parseValue(depth + 1))
+					skip()
+					local separator = string.sub(text, position, position)
+					if separator == "]" then break end
+					if separator ~= "," then problem("Expecting ',' delimiter", position) end
+					local comma = position
+					position += 1
+					skip()
+					if string.sub(text, position, position) == "]" then problem("Illegal trailing comma before end of array", comma) end
+				end
+			end
+			position += 1
+			return py.newList(items)
+		end
+
+		for _, constant in CONSTANTS do
+			local word = constant[1]
+			if string.sub(text, position, position + #word - 1) == word then
+				position += #word
+				if constant[3] and parseConstant ~= nil then return env.call(parseConstant, word) end
+				return constant[2]
+			end
+		end
+		local found, value = parseNumber()
+		if not found then problem("Expecting value", position) end
+		return value
+	end
+
+	if start then
+		position = utf8.offset(text, start + 1) or #text + 1
+		local result = parseValue(0)
+		local before = string.sub(text, 1, position - 1)
+		return result, utf8.len(before) or #before
+	end
+
+	if string.sub(text, 1, 3) == "\239\187\191" then problem("Unexpected UTF-8 BOM (decode using utf-8-sig)", 1) end
+	skip()
+	local result = parseValue(0)
+	skip()
+	if position <= #text then problem("Extra data", position) end
+	return result
+end
+
+---------------------------------------------------------------- module
+
+return function(env)
+	local py, fail = env.py, env.fail
+	local JSONEncoder = env.newClass("JSONEncoder")
+	local JSONDecoder = env.newClass("JSONDecoder")
+
+	local function reader(kw)
+		return function(name) return py.load(kw[name]) end
+	end
+	local function attributeReader(self)
+		return function(name) return env.getAttr(self, name) end
+	end
+
+	local function initializer(className, options, allowed)
+		return env.method(function(args, kw)
+			checkCount(env, className .. ".__init__", args, 1)
+			checkKeywords(env, className .. ".__init__", kw, allowed)
+			local self = args[1]
+			for _, name in options do
+				local value = py.load(kw[name])
+				-- Leave `default` alone unless given, so a subclass method is not hidden.
+				if name ~= "default" or value ~= nil then env.setAttr(self, name, value) end
+			end
+		end)
+	end
+
+	-- Encoder options that are not given must still read as their defaults.
+	JSONEncoder.attrs.__init__ = initializer("JSONEncoder", ENCODER_OPTIONS, ENCODER_SET)
+	JSONEncoder.attrs.default = env.method(function(args)
+		checkCount(env, "default", args, 2)
+		fail("TypeError: Object of type " .. env.typeName(args[2]) .. " is not JSON serializable")
+	end)
+	JSONEncoder.attrs.encode = env.method(function(args)
+		checkCount(env, "encode", args, 2)
+		return serialize(env, args[2], attributeReader(args[1]))
+	end)
+	JSONEncoder.attrs.iterencode = env.method(function(args)
+		checkCount(env, "iterencode", args, 2)
+		return env.iterator(chunker(env, args[2], attributeReader(args[1])))
+	end)
+
+	JSONDecoder.attrs.__init__ = initializer("JSONDecoder", DECODER_OPTIONS, DECODER_SET)
+	JSONDecoder.attrs.decode = env.method(function(args)
+		checkCount(env, "decode", args, 2)
+		return (deserialize(env, args[2], attributeReader(args[1])))
+	end)
+	JSONDecoder.attrs.raw_decode = env.method(function(args, kw)
+		checkKeywords(env, "raw_decode", kw, { idx = true })
+		if args.n < 2 or args.n > 3 then fail("TypeError: raw_decode() takes a string and an optional idx") end
+		local index = args[3]
+		if index == nil then index = py.load(kw.idx) end
+		index = if index == nil then 0 else env.Numbers.toNumber(index)
+		if index < 0 then fail("ValueError: idx cannot be negative") end
+		local value, last = deserialize(env, args[2], attributeReader(args[1]), index)
+		return py.newTuple({ py.store(value), last })
+	end)
+
+	-- cls=... receives every other keyword argument, as in CPython.
+	local function custom(kw)
+		local class = py.load(kw.cls)
+		if class == nil then return nil end
+		local rest = table.clone(kw)
+		rest.cls = nil
+		return env.construct(class, rest)
+	end
+
+	local function dumps(args, kw)
+		checkCount(env, "dumps", args, 1)
+		local encoder = custom(kw)
+		if encoder then return env.call(env.getAttr(encoder, "encode"), args[1]) end
+		local allowed = table.clone(ENCODER_SET)
+		allowed.cls = true
+		checkKeywords(env, "dumps", kw, allowed)
+		return serialize(env, args[1], reader(kw))
+	end
+
+	local function loads(args, kw)
+		checkCount(env, "loads", args, 1)
+		local decoder = custom(kw)
+		if decoder then return env.call(env.getAttr(decoder, "decode"), args[1]) end
+		local allowed = table.clone(DECODER_SET)
+		allowed.cls = true
+		checkKeywords(env, "loads", kw, allowed)
+		return (deserialize(env, args[1], reader(kw)))
+	end
+
+	local function dump(args, kw)
+		checkCount(env, "dump", args, 2)
+		local value, file = args[1], args[2]
+		local function write(chunk)
+			env.call(env.getAttr(file, "write"), chunk)
+		end
+		local encoder = custom(kw)
+		if encoder then
+			env.each(env.call(env.getAttr(encoder, "iterencode"), value), write)
+			return
+		end
+		local allowed = table.clone(ENCODER_SET)
+		allowed.cls = true
+		checkKeywords(env, "dump", kw, allowed)
+		for chunk in chunker(env, value, reader(kw)) do write(chunk) end
+	end
+
+	local function load(args, kw)
+		checkCount(env, "load", args, 1)
+		local text = env.invoke(env.getAttr(args[1], "read"))
+		return loads({ n = 1, text }, kw)
+	end
+
+	return { dumps = dumps, loads = loads, dump = dump, load = load, JSONEncoder = JSONEncoder, JSONDecoder = JSONDecoder }
+end
