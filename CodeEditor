@@ -1,0 +1,578 @@
+-- One code editor: highlighting, fold arrows, caret and selection.
+-- Every tab has its own, so several can be on screen and edited at once.
+
+local Folding = require(script.Parent:WaitForChild("Folding"))
+
+local CodeEditor = {}
+
+-- Colors follow a dark Python theme (PyCharm Darcula-style).
+local KEYWORD_COLOR = "cc7832" -- orange: keywords, True/False/None
+local BUILTIN_COLOR = "9876aa" -- purple: builtin functions, exceptions
+local STRING_COLOR = "6a8759" -- green: strings (incl. f/r/b prefixes)
+local NUMBER_COLOR = "6897bb" -- blue: int / float / hex / binary literals
+local COMMENT_COLOR = "808080" -- gray: comments
+local DEFINITION_COLOR = "ffc66d" -- gold: names after def / class
+local ROBLOX_COLOR = "4ec9b0" -- teal: exposed Roblox globals
+
+local KEYWORDS = {
+	["and"] = true, ["as"] = true, ["assert"] = true, ["async"] = true, ["await"] = true,
+	["break"] = true, ["class"] = true, ["continue"] = true, ["def"] = true, ["del"] = true,
+	["elif"] = true, ["else"] = true, ["except"] = true, ["finally"] = true, ["for"] = true,
+	["from"] = true, ["global"] = true, ["if"] = true, ["import"] = true, ["in"] = true,
+	["is"] = true, ["lambda"] = true, ["nonlocal"] = true, ["not"] = true, ["or"] = true,
+	["pass"] = true, ["raise"] = true, ["return"] = true, ["try"] = true, ["while"] = true,
+	["with"] = true, ["yield"] = true,
+}
+local CONSTANTS = { True = true, False = true, None = true }
+
+local BUILTINS = {
+	print = true, len = true, range = true, str = true, int = true,
+	float = true, bool = true, dict = true, list = true, tuple = true,
+	isinstance = true, abs = true, sorted = true, min = true, max = true,
+	sum = true, enumerate = true, reversed = true, zip = true, map = true,
+	filter = true, any = true, all = true, round = true, chr = true,
+	ord = true, type = true, repr = true, super = true, iter = true,
+	next = true, input = true, hex = true, bin = true, oct = true,
+}
+
+local EXCEPTIONS = {
+	BaseException = true, Exception = true, ArithmeticError = true,
+	AssertionError = true, AttributeError = true, IndentationError = true,
+	IndexError = true, KeyError = true, KeyboardInterrupt = true,
+	LookupError = true, MemoryError = true, ModuleNotFoundError = true,
+	NameError = true, NotImplementedError = true, OSError = true,
+	OverflowError = true, RecursionError = true, RuntimeError = true,
+	StopIteration = true, SyntaxError = true, SystemExit = true,
+	TimeoutError = true, TypeError = true, UnboundLocalError = true,
+	UnsupportedError = true, ValueError = true, ZeroDivisionError = true,
+	ImportError = true,
+}
+
+local ROBLOX_GLOBALS = {
+	game = true, workspace = true, script = true, Enum = true,
+	Instance = true, task = true, Vector2 = true, Vector3 = true,
+	CFrame = true, Color3 = true, UDim = true, UDim2 = true,
+	TweenInfo = true, Ray = true, NumberRange = true,
+	NumberSequence = true, BrickColor = true,
+}
+
+local function escapeRich(Text)
+	Text = string.gsub(Text, "&", "&amp;")
+	Text = string.gsub(Text, "<", "&lt;")
+	return string.gsub(Text, ">", "&gt;")
+end
+
+local function pushToken(Parts, Text, Color)
+	if Text == "" then
+		return
+	end
+
+	local Escaped = escapeRich(Text)
+
+	if Color then
+		table.insert(Parts, `<font color="#{Color}">{Escaped}</font>`)
+	else
+		table.insert(Parts, Escaped)
+	end
+end
+
+-- Finds where a string literal starting at QuotePos ends (index of its
+-- closing quote, or the last index of an unterminated literal).
+local function stringFinish(Source, Quote, QuotePos, Size)
+	local Triple = Quote:rep(3)
+
+	if string.sub(Source, QuotePos, QuotePos + 2) == Triple then
+		local Close = string.find(Source, Triple, QuotePos + 3, true)
+		return if Close then Close + 2 else Size
+	end
+
+	local I = QuotePos + 1
+	while I <= Size do
+		local C = string.sub(Source, I, I)
+		if C == "\\" then
+			I += 2
+		elseif C == Quote then
+			return I
+		elseif C == "\n" then
+			return I - 1 -- unterminated: stop at the line break
+		else
+			I += 1
+		end
+	end
+
+	return Size
+end
+
+-- Tokenizes Python source and returns RichText for the Highlight label.
+local function highlightPython(Source)
+	local Parts = {}
+	local Pos = 1
+	local Size = #Source
+
+	while Pos <= Size do
+		local Char = string.sub(Source, Pos, Pos)
+
+		if Char == "#" then
+			local Newline = string.find(Source, "\n", Pos, true)
+			local Finish = if Newline then Newline - 1 else Size
+			pushToken(Parts, string.sub(Source, Pos, Finish), COMMENT_COLOR)
+			Pos = Finish + 1
+		else
+			-- A string may carry an f/r/b/u prefix (f"...", rb'...').
+			local Prefix = string.match(Source, "^[fFrRbBuU][fFrRbBuU]?['\"]", Pos)
+
+			if Prefix or Char == '"' or Char == "'" then
+				local QuotePos = if Prefix then Pos + #Prefix - 1 else Pos
+				local Quote = string.sub(Source, QuotePos, QuotePos)
+				local Finish = stringFinish(Source, Quote, QuotePos, Size)
+				pushToken(Parts, string.sub(Source, Pos, Finish), STRING_COLOR)
+				Pos = Finish + 1
+			else
+				local Rest = string.sub(Source, Pos)
+				local Word = string.match(Rest, "^[A-Za-z_][A-Za-z0-9_]*")
+
+				if Word then
+					local Color
+					if KEYWORDS[Word] or CONSTANTS[Word] then
+						Color = KEYWORD_COLOR
+					elseif BUILTINS[Word] or EXCEPTIONS[Word] then
+						Color = BUILTIN_COLOR
+					elseif ROBLOX_GLOBALS[Word] then
+						Color = ROBLOX_COLOR
+					end
+
+					pushToken(Parts, Word, Color)
+					Pos += #Word
+
+					-- The name after def/class is a definition.
+					if Word == "def" or Word == "class" then
+						local Gap, Name = string.match(string.sub(Source, Pos), "^(%s*)([A-Za-z_][A-Za-z0-9_]*)")
+						if Name then
+							pushToken(Parts, Gap)
+							pushToken(Parts, Name, DEFINITION_COLOR)
+							Pos += #Gap + #Name
+						end
+					end
+				else
+					local Number = string.match(Rest, "^0[xX]%x+")
+						or string.match(Rest, "^0[bB][01]+")
+						or string.match(Rest, "^0[oO]%d+")
+
+					if not Number then
+						Number = string.match(Rest, "^%d[%d_]*")
+							or string.match(Rest, "^%.%d[%d_]*")
+
+						if Number then
+							Number ..= (string.match(Rest, "^%.%d[%d_]*", #Number + 1) or "")
+							Number ..= (string.match(Rest, "^[eE][+-]?%d+", #Number + 1) or "")
+						end
+					end
+
+					if Number then
+						pushToken(Parts, Number, NUMBER_COLOR)
+						Pos += #Number
+					else
+						pushToken(Parts, Char)
+						Pos += 1
+					end
+				end
+			end
+		end
+	end
+
+	return table.concat(Parts)
+end
+
+local CARET_X_OFFSET = 2
+local SELECTION_COLOR = Color3.fromRGB(42, 88, 160)
+
+-- Frame is a fresh clone of the Studio-built Editor; Gui holds the hidden measuring label.
+function CodeEditor.new(Frame, Gui, Code)
+	local Input = Frame:WaitForChild("Input")
+	local Gutter = Frame:WaitForChild("TextLabel")
+	local Highlight = Frame:WaitForChild("Highlight")
+	local Caret = Input:WaitForChild("Caret")
+
+	local Measure = Instance.new("TextLabel")
+	Measure.Name = "EditorMeasure"
+	Measure.BackgroundTransparency = 1
+	Measure.TextTransparency = 1 -- measuring only, never seen
+	Measure.TextWrapped = false
+	Measure.Text = ""
+	Measure.Parent = Gui
+
+	local function textWidth(Text)
+		if Text == "" then
+			return 0
+		end
+		Measure.FontFace = Input.FontFace
+		Measure.TextSize = Input.TextSize
+		Measure.Text = Text
+		return Measure.TextBounds.X
+	end
+
+	local FoldArrows = Instance.new("Frame")
+	FoldArrows.Name = "FoldArrows"
+	FoldArrows.BackgroundTransparency = 1
+	FoldArrows.ZIndex = 6
+	FoldArrows.Parent = Frame
+
+	-- Long lines scroll sideways. The margin stays pinned to the left edge,
+	-- with a backing behind it so scrolled code slides underneath.
+	Frame.ScrollingDirection = Enum.ScrollingDirection.XY
+	Frame.AutomaticCanvasSize = Enum.AutomaticSize.XY
+
+	local Margin = Instance.new("Frame")
+	Margin.Name = "Margin"
+	Margin.BorderSizePixel = 0
+	Margin.BackgroundColor3 = Frame.BackgroundColor3
+	Margin.BackgroundTransparency = Frame.BackgroundTransparency
+	Margin.ZIndex = 4
+	Margin.Parent = Frame
+	Gutter.ZIndex = 5
+
+	-- The coloured text has to grow with the typed text. Its box would otherwise
+	-- scroll off the pane, and Roblox then stops drawing the whole label.
+	Highlight.AutomaticSize = Enum.AutomaticSize.XY
+
+	-- An invisible marker just past the longest line, so there is room to
+	-- scroll to the caret at the end of it.
+	local EndRoom = Instance.new("Frame")
+	EndRoom.Name = "EndRoom"
+	EndRoom.BackgroundTransparency = 1
+	EndRoom.Parent = Frame
+
+	local function placeEndRoom()
+		local Width = Frame.AbsoluteSize.X
+
+		if Width <= 0 then
+			return
+		end
+
+		-- Pixels on purpose: Roblox ignores percentages when it measures the
+		-- scrolling canvas, and this has to follow the length of the text.
+		EndRoom.Size = UDim2.fromOffset(
+			Input.Position.X.Scale * Width + Input.TextBounds.X + Input.TextSize,
+			1
+		)
+	end
+
+	Input:GetPropertyChangedSignal("TextBounds"):Connect(placeEndRoom)
+
+	local ArrowPool = {}
+	local ArrowLines = {} -- button -> visible line it folds
+	local SelectionFrames = {}
+	local LastText = Code
+	local SettingText = false
+	local LastMove = os.clock()
+
+	local Editor = { Frame = Frame, Input = Input }
+
+	local function setEditorText(Text)
+		SettingText = true
+		LastText = Text
+		Input.Text = Text
+		SettingText = false
+	end
+
+	local function getArrow(Index)
+		local Arrow = ArrowPool[Index]
+
+		if not Arrow then
+			Arrow = Instance.new("TextButton")
+			Arrow.Name = "FoldArrow"
+			Arrow.BackgroundTransparency = 1
+			Arrow.Font = Enum.Font.Code
+			Arrow.TextColor3 = Color3.fromRGB(150, 150, 170)
+			Arrow.ZIndex = 7
+			Arrow.Parent = FoldArrows
+
+			Arrow.Activated:Connect(function()
+				if Input:IsFocused() then
+					Input:ReleaseFocus()
+				end
+
+				setEditorText(Folding.toggle(Input.Text, ArrowLines[Arrow]))
+			end)
+
+			ArrowPool[Index] = Arrow
+		end
+
+		return Arrow
+	end
+
+	local function refreshArrows()
+		local Lines = string.split(Input.Text, "\n")
+		local Height = Input.TextSize
+		local Used = 0
+
+		for Index, Line in Lines do
+			local Folded = Folding.isFolded(Line)
+
+			if Folded or Folding.blockEnd(Lines, Index) then
+				Used += 1
+
+				local Arrow = getArrow(Used)
+				ArrowLines[Arrow] = Index
+				Arrow.Text = if Folded then "►" else "▼"
+				Arrow.TextSize = math.floor(Height * 0.8)
+				Arrow.Position = UDim2.new(0, 0, 0, (Index - 1) * Height)
+				Arrow.Size = UDim2.new(1, 0, 0, Height)
+				Arrow.Visible = true
+			end
+		end
+
+		for Index = Used + 1, #ArrowPool do
+			ArrowPool[Index].Visible = false
+		end
+	end
+
+	local function refresh()
+		if string.find(Input.Text, "\t", 1, true) then
+			local Cursor = Input.CursorPosition
+			local _, Tabs = string.gsub(string.sub(Input.Text, 1, math.max(Cursor - 1, 0)), "\t", "")
+
+			Input.Text = string.gsub(Input.Text, "\t", "    ")
+
+			if Cursor > 0 then
+				Input.CursorPosition = Cursor + Tabs * 3
+			end
+
+			return
+		end
+
+		if not SettingText then
+			local Repaired = Folding.repair(LastText, Input.Text)
+
+			if Repaired then
+				setEditorText(Repaired)
+				return
+			end
+
+			LastText = Input.Text
+		end
+
+		-- Line numbers skip over folded lines; a marker is drawn as "⋯".
+		Gutter.Text = table.concat(Folding.lineNumbers(Input.Text), "\n")
+		Highlight.Text = (string.gsub(highlightPython(Input.Text), Folding.MARKER, "⋯"))
+		refreshArrows()
+	end
+
+	local function updateCaret()
+		local Cursor = Input.CursorPosition
+
+		-- Only the pane being typed in shows a caret.
+		if Cursor < 1 or not Input:IsFocused() then
+			Caret.Visible = false
+			return
+		end
+
+		Caret.Visible = true
+
+		local Lines = string.split(string.sub(Input.Text, 1, Cursor - 1), "\n")
+
+		Caret.Position = UDim2.fromOffset(
+			CARET_X_OFFSET + textWidth(Lines[#Lines]),
+			(#Lines - 1) * Input.TextSize
+		)
+	end
+
+	local function updateSelection()
+		local Anchor = Input.SelectionStart
+		local Cursor = Input.CursorPosition
+		local Used = 0
+
+		if Anchor >= 1 and Cursor >= 1 and Anchor ~= Cursor then
+			local Text = Input.Text
+			local First = math.min(Anchor, Cursor)
+			local Last = math.max(Anchor, Cursor)
+			local Offset = Input.AbsolutePosition - Frame.AbsolutePosition + Frame.CanvasPosition
+			local LineStart = 1
+
+			for Number, Line in string.split(Text, "\n") do
+				local LineEnd = LineStart + #Line - 1
+
+				if First <= LineEnd + 1 and Last > LineStart then
+					local From = math.max(First, LineStart)
+					local To = math.min(Last - 1, LineEnd)
+
+					Used += 1
+
+					local Box = SelectionFrames[Used]
+
+					if not Box then
+						Box = Instance.new("Frame")
+						Box.Name = "Selection" .. Used
+						Box.BackgroundColor3 = SELECTION_COLOR
+						Box.BackgroundTransparency = 0.4
+						Box.BorderSizePixel = 0
+						Box.ZIndex = 3
+						Box.Parent = Frame
+						SelectionFrames[Used] = Box
+					end
+
+					Box.Position = UDim2.fromOffset(
+						Offset.X + CARET_X_OFFSET + textWidth(string.sub(Text, LineStart, From - 1)),
+						Offset.Y + (Number - 1) * Input.TextSize
+					)
+					Box.Size = UDim2.fromOffset(math.max(textWidth(string.sub(Text, From, To)), 2), Input.TextSize)
+					Box.Visible = true
+				end
+
+				LineStart = LineEnd + 2
+			end
+		end
+
+		for Index = Used + 1, #SelectionFrames do
+			SelectionFrames[Index].Visible = false
+		end
+	end
+
+	local function scrollToCursor()
+		if Input.CursorPosition < 1 then
+			return
+		end
+
+		local Lines = string.split(string.sub(Input.Text, 1, Input.CursorPosition - 1), "\n")
+		local Height = Input.TextSize
+		local Top = (#Lines - 1) * Height
+		local View = Frame.AbsoluteWindowSize
+		local X = Frame.CanvasPosition.X
+		local Y = Frame.CanvasPosition.Y
+
+		if Top < Y then
+			Y = Top
+		elseif Top + Height > Y + View.Y then
+			Y = Top + Height - View.Y
+		end
+
+		-- Sideways: keep the caret between the pinned margin and the right edge.
+		local Across = CARET_X_OFFSET + textWidth(Lines[#Lines])
+		local Room = View.X - Input.Position.X.Scale * Frame.AbsoluteSize.X
+
+		if Across < X + CARET_X_OFFSET then
+			X = math.max(Across - CARET_X_OFFSET, 0)
+		elseif Across + Height > X + Room then
+			X = Across + Height - Room
+		end
+
+		Frame.CanvasPosition = Vector2.new(X, Y)
+	end
+
+	-- Margin positions are percentages of the pane, so they are redone when it
+	-- scrolls or changes size.
+	local function pinMargin()
+		local Size = Frame.AbsoluteSize
+
+		if Size.X <= 0 or Size.Y <= 0 then
+			return
+		end
+
+		local X = Frame.CanvasPosition.X / Size.X
+		local Numbers = Gutter.Size.X.Scale
+
+		Margin.Position = UDim2.fromScale(X, Frame.CanvasPosition.Y / Size.Y)
+		Gutter.Position = UDim2.fromScale(X, 0)
+		FoldArrows.Position = UDim2.fromScale(X + Numbers + 2 / Size.X, 0)
+	end
+
+	Input:GetPropertyChangedSignal("Text"):Connect(function()
+		refresh()
+		updateCaret()
+		updateSelection()
+	end)
+
+	Input:GetPropertyChangedSignal("CursorPosition"):Connect(function()
+		LastMove = os.clock()
+		updateCaret()
+		updateSelection()
+		scrollToCursor()
+	end)
+
+	Input:GetPropertyChangedSignal("SelectionStart"):Connect(updateSelection)
+	Input:GetPropertyChangedSignal("TextBounds"):Connect(updateCaret)
+	Input.Focused:Connect(updateCaret)
+	Input.FocusLost:Connect(function()
+		updateCaret()
+		updateSelection()
+	end)
+	Frame:GetPropertyChangedSignal("CanvasPosition"):Connect(pinMargin)
+
+	-- The canvas widens a moment after the text changes, so follow the caret again.
+	Frame:GetPropertyChangedSignal("AbsoluteCanvasSize"):Connect(function()
+		if Input:IsFocused() then
+			scrollToCursor()
+		end
+	end)
+
+	-- Blink the caret while focused; it stays solid briefly after each move.
+	local Blink = task.spawn(function()
+		while true do
+			task.wait(0.5)
+
+			if Input.CursorPosition < 1 or not Input:IsFocused() then
+				Caret.Visible = false
+			elseif os.clock() - LastMove > 0.5 then
+				Caret.Visible = not Caret.Visible
+			else
+				Caret.Visible = true
+			end
+		end
+	end)
+
+	-- The margins follow the text size, so they stay readable in a narrow pane.
+	-- They are worked out from the text, then applied as percentages of the pane.
+	local function layoutMargins()
+		local Width = Frame.AbsoluteSize.X
+
+		if Width <= 0 then
+			return
+		end
+
+		local Size = Input.TextSize
+		local Numbers = math.ceil(Size * 2.2) / Width
+		local Arrows = Size / Width
+		local Left = Numbers + Arrows + 6 / Width
+
+		Gutter.Size = UDim2.fromScale(Numbers, 1)
+		FoldArrows.Size = UDim2.fromScale(Arrows, 1)
+		Margin.Size = UDim2.fromScale(Left, 1)
+		Input.Position = UDim2.fromScale(Left, 0)
+		Input.Size = UDim2.fromScale(1 - Left, 1)
+		Highlight.Position = Input.Position
+		Highlight.Size = Input.Size
+
+		pinMargin()
+		placeEndRoom()
+	end
+
+	Frame:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutMargins)
+
+	function Editor:SetTextSize(Size)
+		Input.TextSize = Size
+		Highlight.TextSize = Size
+		Gutter.TextSize = Size
+		Caret.Size = UDim2.fromOffset(2, Size)
+
+		layoutMargins()
+		refreshArrows()
+		updateCaret()
+	end
+
+	function Editor:GetText()
+		return Input.Text
+	end
+
+	function Editor:Destroy()
+		task.cancel(Blink)
+		Measure:Destroy()
+		Frame:Destroy()
+	end
+
+	Input.Text = Code
+	refresh()
+
+	return Editor
+end
+
+return CodeEditor
