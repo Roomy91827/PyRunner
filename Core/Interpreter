@@ -50,7 +50,7 @@ local function toRoblox(value, depth)
 	end
 	return copy
 end
-local ALLOWED_LIBRARIES = { math = true, random = true, string = true, time = true, functools = true, copy = true, asyncio = true }
+local ALLOWED_LIBRARIES = { math = true, random = true, string = true, time = true, functools = true, copy = true, asyncio = true, json = true, io = true, collections = true }
 
 -- Roblox constructors and libraries. A float such as 4 / 2 is boxed inside Python and must
 -- be handed to these as a plain number.
@@ -143,7 +143,7 @@ local function newState(options)
 	-- Iterators are plain functions that return the next item (None as the NONE sentinel) or nil once
 	-- exhausted, so everything that already loops over a function keeps working. The value is the kind.
 	local iterators = setmetatable({}, { __mode = "k" })
-	local fnNames = setmetatable({}, { __mode = "k" }) -- Python functions -> __name__
+	local fnNames = py.functionNames -- Python functions -> __name__ (shared with Runtime's repr)
 	local function makeIterator(list, kind)
 		local position = 0
 		local function iterator()
@@ -253,6 +253,14 @@ local function newState(options)
 		return builtins.len(value)
 	end
 	signatures[globals.len] = builtins.__signatures.len
+	local plainIsinstance = globals.isinstance
+	globals.isinstance = function(value, class)
+		if type(class) == "function" and py.typeNames[class] then
+			return py.subtypes[value or false] ~= nil and py.subtypes[value].class == class
+		end
+		return plainIsinstance(value, class)
+	end
+	signatures[globals.isinstance] = builtins.__signatures.isinstance
 	globals.abs = function(value)
 		local found, result = invokeSpecial(value, "__abs__")
 		if found then return result end
@@ -325,6 +333,11 @@ local function newState(options)
 			if found then return py.truthy(result) end
 		end
 		if a == b then return true end
+		local special = py.subtypes[a or false] or py.subtypes[b or false]
+		if special and special.equal then
+			local same = special.equal(a, b)
+			if same ~= nil then return same end
+		end
 		if isNumeric(a) and isNumeric(b) then return Numbers.compare(a, b) == 0 end
 		if type(a) ~= "table" or type(b) ~= "table" then return false end
 		-- dict.keys() and dict.items() compare like sets.
@@ -351,6 +364,7 @@ local function newState(options)
 	end
 
 	local function typeName(v)
+		if py.subtypes[v or false] then return py.subtypes[v].name end
 		if v == nil or v == NONE then return "NoneType"
 		elseif type(v) == "boolean" then return "bool"
 		elseif type(v) == "number" then return if v % 1 == 0 then "int" else "float"
@@ -747,12 +761,26 @@ local function newState(options)
 		elseif type(object) == "table" then
 			local meta = getmetatable(object)
 			if rawget(object, "__issuper") then -- super(): look the name up on the parent class
-				local base = object.cls.__parent
-				local f = base and base.attrs[name]
+				-- continue along the MRO of the object's own class, after the current class
+				local start, target = object.cls, object.target
+				local kind = start
+				if type(target) == "table" and rawget(target, "__isclass") and table.find(target.__mro, start) then
+					kind = target
+				else
+					local own = classOf(target)
+					if own and table.find(own.__mro, start) then kind = own end
+				end
+				local f, base = nil, start.__parent
+				for i = table.find(kind.__mro, start) + 1, #kind.__mro do
+					local found = rawget(kind.__mro[i].attrs, name)
+					if found ~= nil then f, base = found, kind.__mro[i] break end
+				end
 				if f == nil then f = model.objectClass.attrs[name] end
 				if f == nil then fail("AttributeError: 'super' object has no attribute '" .. name .. "'") end
 				if model.hasMethod(f, "__get__") then return (select(2, invokeSpecial(f, "__get__", object.target, base))) end
 				if info[f] and name ~= "__new__" then value = bind(f, object.target) else value = f end
+			elseif py.subtypes[object] and py.subtypes[object].get(object, name) ~= nil then
+				value = py.subtypes[object].get(object, name)
 			elseif meta and meta.__pyclass then -- instance
 				return model.getAttribute(object, name)
 			elseif meta == DictMeta then
@@ -775,6 +803,16 @@ local function newState(options)
 				value = nil
 			elseif rawget(object, "__isclass") or rawget(object, "__ismodule") then
 				if name == "__name__" and rawget(object, "__isclass") then return object.name end
+				if rawget(object, "__isclass") then
+					if name == "__bases__" then
+						return py.newTuple(if #object.__bases > 0 then table.clone(object.__bases) else { model.objectClass })
+					elseif name == "__mro__" or (name == "mro" and object.attrs.mro == nil) then
+						local order = table.clone(object.__mro)
+						if object ~= model.objectClass then table.insert(order, model.objectClass) end
+						if name == "__mro__" then return py.newTuple(order) end
+						return function() return py.newList(table.clone(order)) end
+					end
+				end
 				value = object.attrs[name]
 				if rawget(object, "__isclass") then
 					if value == nil then value = model.objectClass.attrs[name] end
@@ -837,8 +875,7 @@ local function newState(options)
 				object = (call(new, full, kw))
 				-- __init__ only runs when __new__ returned an instance of this class.
 				local class = classOf(object)
-				while class and class ~= fn do class = class.__parent end
-				if not class then return object end
+				if not (class and table.find(class.__mro, fn)) then return object end
 			else
 				object = model.allocate(fn, args)
 			end
@@ -902,9 +939,50 @@ local function newState(options)
 		return f
 	end
 
+	-- C3 linearisation: the method resolution order of a class with these bases.
+	local function linearize(bases)
+		local sequences = {}
+		for _, base in bases do table.insert(sequences, table.clone(base.__mro)) end
+		table.insert(sequences, table.clone(bases))
+		local result = {}
+		while true do
+			local chosen, remaining = nil, false
+			for _, sequence in sequences do
+				local head = sequence[1]
+				if not head then continue end
+				remaining = true
+				local blocked = false
+				for _, other in sequences do
+					if table.find(other, head, 2) then blocked = true break end
+				end
+				if not blocked then chosen = head break end
+			end
+			if not remaining then return result end
+			if not chosen then
+				local names = {}
+				for _, base in bases do table.insert(names, base.name) end
+				fail("TypeError: Cannot create a consistent method resolution order (MRO) for bases " .. table.concat(names, ", "))
+			end
+			table.insert(result, chosen)
+			for _, sequence in sequences do
+				if sequence[1] == chosen then table.remove(sequence, 1) end
+			end
+		end
+	end
+
+	-- `base` is nil, one class, or a list of classes.
 	local function newClass(name, base)
-		local attrs = setmetatable({}, { __index = base and base.attrs })
-		local class = { __isclass = true, __parent = base, attrs = attrs, name = name }
+		local bases = if base == nil then {} elseif rawget(base, "__isclass") then { base } else base
+		local mro = linearize(bases)
+		local attrs = setmetatable({}, { __index = function(_, key)
+			for i = 2, #mro do
+				local value = rawget(mro[i].attrs, key)
+				if value ~= nil then return value end
+			end
+			return nil
+		end })
+		local class = { __isclass = true, __parent = bases[1], __bases = bases, __mro = mro, attrs = attrs, name = name }
+		table.insert(mro, 1, class)
 		class.meta = { __pyclass = class, __tostring = function(self)
 			local method = attrs.__str__ or attrs.__repr__
 			return if method then method(self) else "<" .. name .. " object>"
@@ -925,7 +1003,8 @@ local function newState(options)
 
 	local function reprValue(v)
 		if type(v) == "string" then
-			return "'" .. string.gsub(string.gsub(v, "[\\']", "\\%0"), "\n", "\\n") .. "'"
+			local escaped = string.gsub(string.gsub(v, "[\\']", "\\%0"), "[\n\r\t]", { ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" })
+			return "'" .. escaped .. "'"
 		end
 		if type(v) == "table" then
 			local meta = getmetatable(v)
@@ -937,11 +1016,7 @@ local function newState(options)
 	define("repr", reprValue)
 
 	function isExceptionClass(class)
-		while class do
-			if class == excClasses.BaseException then return true end
-			class = class.__parent
-		end
-		return false
+		return class ~= nil and table.find(class.__mro, excClasses.BaseException) ~= nil
 	end
 
 	excClasses.BaseException = newClass("BaseException", nil)
@@ -1051,11 +1126,7 @@ local function newState(options)
 		if type(spec) == "table" then
 			if rawget(spec, "__isclass") and isExceptionClass(spec) then
 				local class = getmetatable(exc).__pyclass
-				while class do
-					if class == spec then return true end
-					class = class.__parent
-				end
-				return false
+				return table.find(class.__mro, spec) ~= nil
 			elseif isTuple(spec) then
 				for _, option in spec do
 					if matches(exc, option) then return true end
@@ -1114,8 +1185,7 @@ local function newState(options)
 		local class = classOf(value)
 		if class then
 			-- A class that defines __eq__ without __hash__ is unhashable, like Python.
-			local current = class
-			while current do
+			for _, current in class.__mro do
 				local method = rawget(current.attrs, "__hash__")
 				if method == NONE or (method == nil and rawget(current.attrs, "__eq__") ~= nil) then
 					fail("TypeError: unhashable type: '" .. class.name .. "'")
@@ -1125,7 +1195,6 @@ local function newState(options)
 					if type(result) ~= "number" or result % 1 ~= 0 then fail("TypeError: __hash__ method should return an integer") end
 					return result
 				end
-				current = current.__parent
 			end
 			return identity(value)
 		end
@@ -1475,6 +1544,8 @@ local function newState(options)
 			if hook then call(hook, { n = 3, object, name, value }, {}) else defaultSet(object, name, value) end
 		elseif type(object) == "table" and rawget(object, "__isclass") then
 			object.attrs[name] = py.store(value)
+		elseif type(object) == "table" and py.subtypes[object] and py.subtypes[object].set then
+			py.subtypes[object].set(object, name, value)
 		elseif type(object) == "userdata" then
 			object[name] = toRoblox(value) -- Roblox instances support property assignment
 		else
@@ -1544,6 +1615,7 @@ local function newState(options)
 	-- int, float, str, bool, list, tuple and dict are the builtin functions themselves, so that
 	-- `type(x) == int` and isinstance keep working. Everything else gets a class object.
 	local function typeOf(value)
+		if py.subtypes[value or false] then return py.subtypes[value].class end
 		if value == nil or value == NONE then return classNamed("NoneType") end
 		local kind = type(value)
 		if kind == "boolean" then return globals.bool
@@ -1585,6 +1657,8 @@ local function newState(options)
 		if matches(exc, excClasses.StopIteration) then return nil end
 		error(problem, 0)
 	end
+
+	model.advance = advance
 
 	define("iter", function(value)
 		if iterators[value] == "coroutine" then fail("TypeError: 'coroutine' object is not iterable (did you forget 'await'?)") end
@@ -1777,7 +1851,8 @@ local function newState(options)
 			elseif k == "ImportFrom" then for _, n in node.names do locals[n.alias or n.name] = true end
 			elseif k == "Global" or k == "Nonlocal" then for _, n in node.names do outer[n] = k end
 			elseif k == "With" then for _, it in node.items do if it.target then target(it.target) end end
-			elseif k == "Try" then for _, h in node.handlers do if h.name then target(h.name) end end end
+			elseif k == "Try" then for _, h in node.handlers do if h.name then target(h.name) end end
+			elseif k == "NamedExpr" then target(node.target) end
 			AST.children(node, walk)
 		end
 		for _, s in body do walk(s) end
@@ -1863,7 +1938,12 @@ local function newState(options)
 	-- the loop variables of a comprehension, as in `for k, v in pairs`
 	function model.targetNames(node)
 		local names = {}
-		for _, target in node.targets do names[target.id] = true end
+		local function add(target)
+			if target.kind == "Name" then names[target.id] = true
+			elseif target.kind == "Starred" then add(target.value)
+			elseif target.kind == "Tuple" or target.kind == "List" then for _, e in target.elements do add(e) end end
+		end
+		for _, target in node.targets do add(target) end
 		return names
 	end
 
@@ -2265,11 +2345,7 @@ local function newState(options)
 	end
 
 	local function isSubclass(class, base)
-		while class do
-			if class == base then return true end
-			class = class.__parent
-		end
-		return false
+		return class ~= nil and table.find(class.__mro, base) ~= nil
 	end
 
 	local function binary(op, a, b, inPlace)
@@ -2290,6 +2366,11 @@ local function newState(options)
 			end
 			if not found then fail(`TypeError: unsupported operand type(s) for {op}: '{typeName(a)}' and '{typeName(b)}'`) end
 			return result
+		end
+		local custom = py.subtypes[a or false] or py.subtypes[b or false]
+		if custom and custom.binary then
+			local result = custom.binary(op, a, b, inPlace)
+			if result ~= nil then return result end
 		end
 		if (op == "|" or op == "&" or op == "-" or op == "^") and (model.isSetView(a) or model.isSetView(b)) then
 			a, b = model.makeSet(a, false), model.makeSet(b, false)
@@ -2387,6 +2468,13 @@ local function newState(options)
 	end
 
 	local function compare(op, a, b)
+		if RICH[op] then
+			local custom = py.subtypes[a or false]
+			if custom and custom.compare then
+				local made = custom.compare(op, a, b)
+				if made ~= nil then return made end
+			end
+		end
 		if RICH[op] and (classOf(a) or classOf(b)) then
 			local found, result = binarySpecial(a, b, RICH[op][1], RICH[op][2])
 			if found then return py.truthy(result) end
@@ -2424,7 +2512,14 @@ local function newState(options)
 			local meta = getmetatable(object)
 			if info[object] or meta == SetMeta or meta == ViewMeta or (meta and meta.__pyclass) or rawget(object, "__isclass") then fail("TypeError: object is not subscriptable") end
 			local v = py.dictGet(object, model.dictKey(object, key))
-			if v == nil then failWith("KeyError", key) end
+			if v == nil then
+				local custom = py.subtypes[object]
+				if custom and custom.missing then
+					local made = custom.missing(object, key)
+					if made ~= nil then return py.load(made) end -- stored form, so a default of None is not a KeyError
+				end
+				failWith("KeyError", key)
+			end
 			return py.load(v)
 		elseif type(object) ~= "table" and type(object) ~= "string" then
 			fail("TypeError: object is not subscriptable")
@@ -2499,11 +2594,23 @@ local function newState(options)
 			if node.value == "None" then return nil end
 			return node.value == "True"
 		elseif k == "Name" then return lookup(scope, node.id)
+		elseif k == "NamedExpr" then
+			local value = evaluate(node.value, scope)
+			local target = scope
+			while target.isComp do target = target.parent end
+			assignName(target, node.target.id, value)
+			return value
+		elseif k == "SliceLiteral" then
+			return model.makeSlice(
+				node.start and evaluate(node.start, scope),
+				node.stop and evaluate(node.stop, scope),
+				node.step and evaluate(node.step, scope))
 		elseif k == "GeneratorExp" then
 			-- Evaluate the iterable immediately, but generate values lazily.
 			local source = model.compSource(node, scope)
 
 			local compScope = {
+				isComp = true,
 				vars = {},
 				locals = model.targetNames(node),
 				outer = {},
@@ -2609,6 +2716,7 @@ local function newState(options)
 
 			-- Give the comprehension variable its own scope.
 			local compScope = {
+				isComp = true,
 				vars = {},
 				locals = model.targetNames(node),
 				outer = {},
@@ -2643,6 +2751,7 @@ local function newState(options)
 			local source = model.compSource(node, scope)
 
 			local compScope = {
+				isComp = true,
 				vars = {},
 				locals = model.targetNames(node),
 				outer = {},
@@ -2678,6 +2787,7 @@ local function newState(options)
 			local source = model.compSource(node, scope)
 
 			local compScope = {
+				isComp = true,
 				vars = {},
 				locals = model.targetNames(node),
 				outer = {},
@@ -2767,12 +2877,22 @@ local function newState(options)
 			local v = evaluate(node.operand, scope)
 			local found, result = invokeSpecial(v, "__neg__")
 			if found then return result end
+			local custom = py.subtypes[v or false]
+			if custom and custom.unary then
+				local made = custom.unary("-", v)
+				if made ~= nil then return made end
+			end
 			if not isNumeric(v) then fail("TypeError: bad operand type for unary -") end
 			return Numbers.negate(v)
 		elseif k == "Positive" then
 			local v = evaluate(node.operand, scope)
 			local found, result = invokeSpecial(v, "__pos__")
 			if found then return result end
+			local custom = py.subtypes[v or false]
+			if custom and custom.unary then
+				local made = custom.unary("+", v)
+				if made ~= nil then return made end
+			end
 			if type(v) == "boolean" then return if v then 1 else 0 end
 			if not isNumeric(v) then fail(`TypeError: bad operand type for unary +: '{typeName(v)}'`) end
 			return v
@@ -2903,9 +3023,100 @@ local function newState(options)
 		end
 	end
 
+	local identities, lastIdentity = setmetatable({}, { __mode = "k" }), 0
+	function model.identityNumber(value)
+		if type(value) == "string" then return #value .. "=" .. value end
+		if type(value) == "number" then return string.format("%.17g", value) end
+		if type(value) == "boolean" then return value end
+		if not identities[value] then
+			lastIdentity += 1
+			identities[value] = lastIdentity
+		end
+		return identities[value]
+	end
+
+	-- What the library modules written against the interpreter (json, io, collections) need from it.
+	function model.libraryEnv()
+		return {
+			py = py, Numbers = Numbers, fail = fail, typeName = typeName, str = str,
+			maxItems = MAX_ITEMS, maxText = MAX_TEXT,
+			call = function(fn, value) return (call(fn, { n = 1, value }, {})) end,
+			invoke = function(fn) return (call(fn, { n = 0 }, {})) end,
+			keyword = function(fn) keywordBuiltins[fn] = true return fn end,
+			name = function(fn, name) fnNames[fn] = name end,
+			callable = function(value)
+				return type(value) == "function" or (type(value) == "table" and (rawget(value, "__isclass") or special(value, "__call__") ~= nil))
+			end,
+			items = items, equal = equal, repr = reprValue, binary = binary,
+			less = function(a, b) return lessThan(a, b, "<") end,
+			key = function(d, key) return model.dictKey(d, key) end,
+			keywordNames = function(kw) return model.keywordNames(kw) end,
+			merge = function(target, source) return model.mergeDict(target, source) end,
+			keyError = function(key) failWith("KeyError", key) end,
+			-- Text that is the same exactly when two stored values are the same object or value.
+			identity = function(value) return type(value) .. ":" .. tostring(model.identityNumber(value)) end,
+			construct = function(class, kw) return (call(class, { n = 0 }, kw)) end,
+			newClass = function(name) return newClass(name, nil) end,
+			getAttr = function(object, name) return attribute(object, name) end,
+			setAttr = function(object, name, value) model.setAttribute(object, name, value) end,
+			-- A method of a built-in class; `implementation(args, kw)` gets self as args[1].
+			method = function(implementation)
+				local function f(...) return implementation(table.pack(...), {}) end
+				info[f] = implementation
+				return f
+			end,
+			-- A Python iterator from a function that returns the next item, or nil at the end.
+			iterator = function(nextItem)
+				iterators[nextItem] = "generator"
+				return nextItem
+			end,
+			each = function(value, visit)
+				local it = call(globals.iter, { n = 1, value }, {})
+				while true do
+					local item = model.advance(it)
+					if item == nil then break end
+					visit(py.load(item))
+				end
+			end,
+		}
+	end
+
+	-- json lives in PythonLibraries.json.
+	function model.loadJson()
+		if model.jsonModule then return model.jsonModule end
+		local library = require(Libraries:WaitForChild("json"))
+		local JSONDecodeError = newClass("JSONDecodeError", excClasses.ValueError)
+		local env = model.libraryEnv()
+		env.decodeError = function(message, document, position, line, column)
+				local text = message .. ": line " .. line .. " column " .. column .. " (char " .. position .. ")"
+				local exception = call(JSONDecodeError, { n = 1, text }, {})
+				for name, value in { msg = message, doc = document, pos = position, lineno = line, colno = column } do
+					model.setAttribute(exception, name, value)
+				end
+				throw(exception)
+		end
+		local attrs = library(env)
+		attrs.JSONDecodeError = JSONDecodeError
+		for _, name in { "dumps", "loads", "dump", "load" } do
+			keywordBuiltins[attrs[name]] = true
+			fnNames[attrs[name]] = name
+		end
+		model.jsonModule = { __ismodule = true, attrs = attrs }
+		return model.jsonModule
+	end
+
 	local function import(module)
-		if not ALLOWED_LIBRARIES[module] then fail("ModuleNotFoundError: No module named '" .. module .. "' (available: math, random, string, time, functools, copy, asyncio)") end
+		if not ALLOWED_LIBRARIES[module] then fail("ModuleNotFoundError: No module named '" .. module .. "' (available: math, random, string, time, functools, copy, asyncio, json, io, collections)") end
 		if module == "asyncio" then return model.loadAsyncio() end
+		if module == "json" then return model.loadJson() end
+		if module == "collections" then
+			model.collectionsModule = model.collectionsModule or { __ismodule = true, attrs = require(Libraries:WaitForChild("collections"))(model.libraryEnv()) }
+			return model.collectionsModule
+		end
+		if module == "io" then
+			model.ioModule = model.ioModule or { __ismodule = true, attrs = require(Libraries:WaitForChild("io"))(model.libraryEnv()) }
+			return model.ioModule
+		end
 		if module == "copy" then
 			return { __ismodule = true, attrs = { copy = model.copy, deepcopy = function(value) return model.deepcopy(value, {}) end } }
 		end
@@ -2948,6 +3159,7 @@ local function newState(options)
 			for k, v in pairs(value) do rawset(object, k, v) end
 			return object
 		end
+		if py.subtypes[value or false] then return py.subtypes[value].copy(value) end
 		if type(value) == "table" then
 			local meta = getmetatable(value)
 			if meta == ListMeta then return table.clone(value) end
@@ -2960,6 +3172,15 @@ local function newState(options)
 	function model.deepcopy(value, memo)
 		if value == NONE or type(value) ~= "table" then return value end
 		if memo[value] then return memo[value] end
+		local custom = py.subtypes[value]
+		if custom then
+			local function deep(item) return model.deepcopy(item, memo) end
+			if custom.deepcopy then return custom.deepcopy(value, deep, memo) end
+			local result = custom.copy(value) -- a dict with its own class: copy, then deepen the values
+			memo[value] = result
+			for _, key in py.dictKeys(value) do py.dictSet(result, key, py.load(deep(py.dictGet(value, key)))) end
+			return result
+		end
 		if classOf(value) then
 			if model.hasMethod(value, "__deepcopy__") then
 				local _, result = invokeSpecial(value, "__deepcopy__", py.newDict({}))
@@ -3411,15 +3632,19 @@ def as_completed(aws, *, timeout=None):
 			end
 			if node.orelse then return execBlock(node.orelse, scope) end
 		elseif k == "While" then
+			local broke = false
 			while py.truthy(evaluate(node.test, scope)) do
 				local signal, value = execBlock(node.body, scope)
-				if signal == "break" then break elseif signal == "return" then return signal, value end
+				if signal == "break" then broke = true break elseif signal == "return" then return signal, value end
 				step(node)
 			end
+			-- else runs unless `break` ended the loop; its own break/continue belong to an outer loop
+			if node.orelse and not broke then return execBlock(node.orelse, scope) end
 		elseif k == "For" then
 			local source = evaluate(node.iter, scope)
 			source = if node.isAsync then model.asyncIterator(source, scope, node) else iterable(source)
 			local unchanged = model.watchSize(source)
+			local broke = false
 			for _, item in py.iter(source) do
 				step(node)
 
@@ -3434,12 +3659,14 @@ def as_completed(aws, *, timeout=None):
 				local signal, value = execBlock(node.body, scope)
 
 				if signal == "break" then
+					broke = true
 					break
 				elseif signal == "return" then
 					return signal, value
 				end
 				if unchanged then unchanged() end
 			end
+			if node.orelse and not broke then return execBlock(node.orelse, scope) end
 		
 		elseif k == "Yield" or k == "YieldFrom" then model.evaluateYield(node, scope)
 		elseif k == "Return" then return "return", node.value and evaluate(node.value, scope)
@@ -3471,12 +3698,21 @@ def as_completed(aws, *, timeout=None):
 				table.insert(decorators, evaluate(decorator, scope))
 			end
 
-			local base = node.base and evaluate(node.base, scope)
-
-			if base and not (type(base) == "table" and rawget(base, "__isclass")) then
-				fail("TypeError: base must be a class you defined")
+			local bases = {}
+			for _, expression in node.bases do
+				local base = evaluate(expression, scope)
+				if not (type(base) == "table" and rawget(base, "__isclass")) then
+					fail("TypeError: base must be a class you defined")
+				end
+				if table.find(bases, base) then fail("TypeError: duplicate base class " .. base.name) end
+				table.insert(bases, base)
 			end
-			if base == model.objectClass then base = nil end
+			-- every class already ends in object, so it is only legal as the last base
+			local objectAt = table.find(bases, model.objectClass)
+			if objectAt then
+				if objectAt ~= #bases then fail("TypeError: Cannot create a consistent method resolution order (MRO): object must be the last base") end
+				table.remove(bases)
+			end
 
 			local keywords = {}
 			for _, keyword in node.keywords or {} do
@@ -3496,7 +3732,7 @@ def as_completed(aws, *, timeout=None):
 			execBlock(node.body, body)
 
 			-- Create the class object and its attributes.
-			local class = newClass(node.name, base)
+			local class = newClass(node.name, bases)
 			for name, v in body.vars do
 				class.attrs[name] = v -- keeps `x = None` attributes
 			end
@@ -3515,7 +3751,11 @@ def as_completed(aws, *, timeout=None):
 				end
 			end
 
-			local hook = base and base.attrs.__init_subclass__
+			local hook = nil
+			for i = 2, #class.__mro do
+				hook = rawget(class.__mro[i].attrs, "__init_subclass__")
+				if hook then break end
+			end
 			if hook then call(hook, { n = 1, class }, keywords)
 			elseif next(keywords) then fail("TypeError: __init_subclass__() takes no keyword arguments") end
 
