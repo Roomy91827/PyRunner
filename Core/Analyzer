@@ -1,0 +1,559 @@
+-- Analyzer: decides what every name refers to and where each `local` must be declared.
+-- Python scoping: assigning a name anywhere in a function makes it local to that function
+-- (unless declared global/nonlocal); `if`, `for`, `while` and `try` do not create scopes.
+local AST = require(script.Parent.AST)
+
+local Analyzer = {}
+
+-- Python-style built-ins provided by the Runtime module (a user binding of the same name wins).
+Analyzer.BUILTINS = {}
+for _, name in {
+	"len", "range", "str", "int", "float", "bool", "abs",
+	"list", "tuple", "dict", "enumerate", "isinstance",
+	"max", "min", "sum", "super", "hex", "oct", "bin"
+	} do
+	Analyzer.BUILTINS[name] = true
+end
+
+-- Luau and Roblox globals. Used only for diagnostics: unknown names are still emitted unchanged.
+Analyzer.GLOBALS = {}
+for name in string.gmatch([[game workspace script shared plugin Enum Instance task time tick wait delay spawn
+	warn print require typeof type assert error select unpack pcall xpcall ipairs pairs next tostring tonumber
+	setmetatable getmetatable rawget rawset rawequal rawlen newproxy math string table coroutine os utf8 bit32
+	buffer vector debug elapsedTime settings UserSettings stats version gcinfo collectgarbage loadstring
+	getfenv setfenv _G _VERSION
+	Vector2 Vector3 Vector2int16 Vector3int16 CFrame UDim UDim2 Color3 BrickColor NumberRange NumberSequence
+	NumberSequenceKeypoint ColorSequence ColorSequenceKeypoint Ray RaycastParams OverlapParams Region3
+	Region3int16 Rect TweenInfo PhysicalProperties Axes Faces Random DateTime PathWaypoint Font
+	CatalogSearchParams DockWidgetPluginGuiInfo FloatCurveKey RotationCurveKey Path2DControlPoint SharedTable
+	Content Secret]], "[%w_]+") do
+	Analyzer.GLOBALS[name] = true
+end
+
+function Analyzer.analyze(module, diagnostics)
+	local result = {
+		scopes = {},
+		kind = {},
+		inline = {},
+		binding = {},
+		signatures = {}, -- FunctionDef node -> parameter information
+		functionSignatures = {},
+	}
+	local allScopes = {}
+
+	local function newScope(node, kind, parent)
+		local scope = { node = node, kind = kind, parent = parent, bindings = {}, order = {}, globals = {}, nonlocals = {} }
+		result.scopes[node] = scope
+		table.insert(allScopes, scope)
+		return scope
+	end
+
+	local function bind(scope, name, at)
+		local binding = scope.bindings[name]
+		if not binding then
+			if string.sub(name, 1, 4) == "__py" or string.sub(name, 1, 4) == "__r_" then
+				diagnostics.error("NameError", "names starting with '__py' or '__r_' are reserved", at)
+			elseif Analyzer.GLOBALS[name] then
+				diagnostics.warn("'" .. name .. "' shadows the built-in Roblox/Luau global of the same name", at)
+			end
+			binding = { name = name, scope = scope, loopOnly = true }
+			scope.bindings[name] = binding
+			table.insert(scope.order, binding)
+		end
+		return binding
+	end
+
+	local moduleScope = newScope(module, "module", nil)
+
+	---------------------------------------------------------------- pass 1: collect bindings
+
+	local collect
+
+	local function collectTarget(scope, target, flag)
+		if target.kind == "Name" then
+			if scope.globals[target.id] then
+				bind(moduleScope, target.id, target)[flag] = true
+			elseif not scope.nonlocals[target.id] then
+				bind(scope, target.id, target)[flag] = true
+			end
+		elseif target.kind == "Tuple" or target.kind == "List" then
+			for _, element in target.elements do
+				collectTarget(scope, element, flag)
+			end
+		elseif target.kind == "Starred" then
+			collectTarget(scope, target.value, flag)
+		end
+	end
+
+	local function declarations(scope, node)
+		if node.kind == "Global" or node.kind == "Nonlocal" then
+			for _, name in node.names do
+				if scope.bindings[name] and scope.bindings[name].isParam then
+					diagnostics.error("SyntaxError", "'" .. name .. "' is a parameter and cannot be declared " .. string.lower(node.kind), node)
+				elseif node.kind == "Global" then
+					scope.globals[name] = true
+					if scope ~= moduleScope then
+						bind(moduleScope, name, node).declaredGlobal = true
+					end
+				elseif scope.kind == "module" then
+					diagnostics.error("SyntaxError", "nonlocal declaration is not allowed at module level", node)
+				else
+					scope.nonlocals[name] = node
+				end
+			end
+		elseif node.kind ~= "FunctionDef" and node.kind ~= "Lambda" and node.kind ~= "ClassDef" then
+			AST.children(node, function(child)
+				declarations(scope, child)
+			end)
+		end
+	end
+
+	local function collectFunction(node, parent)
+		local scope = newScope(node, node.kind == "Lambda" and "lambda" or "function", parent)
+		local signature = {}
+
+		for _, param in node.params do
+			table.insert(signature, {
+				name = param.id,
+				default = param.default ~= nil,
+				keywordOnly = param.keywordOnly == true,
+			})
+		end	
+
+		result.signatures[node] = signature
+		local params = table.clone(node.params)
+		table.insert(params, node.vararg)
+		for _, param in params do
+			bind(scope, param.id, param).isParam = true
+			result.binding[param] = scope.bindings[param.id]
+		end
+		if node.kind == "FunctionDef" then
+			for _, statement in node.body do
+				declarations(scope, statement)
+			end
+		end
+		for _, param in node.params do
+			if param.default then
+				collect(scope, param.default)
+			end
+		end
+		if node.kind == "Lambda" then
+			collect(scope, node.body)
+		else
+			for _, statement in node.body do
+				collect(scope, statement)
+			end
+		end
+	end
+
+	function collect(scope, node)
+		local kind = node.kind
+		if kind == "FunctionDef" then
+			collectTarget(scope, AST.node("Name", node, { id = node.name }), "plain")
+			collectFunction(node, scope)
+			for _, decorator in node.decorators or {} do
+				collect(scope, decorator)
+			end
+			return
+		elseif kind == "Lambda" then
+			collectFunction(node, scope)
+			return
+		elseif kind == "ClassDef" then
+			
+			for _, decorator in node.decorators or {} do
+				collect(scope, decorator)
+			end
+			
+			collectTarget(scope, AST.node("Name", node, { id = node.name }), "plain")
+			if node.base then
+				collect(scope, node.base)
+			end
+			-- A class body is not an enclosing scope for its methods.
+			for _, statement in node.body do
+				if statement.kind == "FunctionDef" then
+					collectFunction(statement, scope)
+				elseif statement.kind == "Assign" then
+					collect(scope, statement.value)
+				end
+			end
+			return
+		elseif kind == "ListComp" or kind == "GeneratorExp" then
+			local compScope = newScope(node, "comprehension", scope)
+			for _, target in node.targets do
+				bind(compScope, target.id, target)
+			end
+
+			-- The first iterable is evaluated in the surrounding scope.
+			collect(scope, node.iter)
+
+			-- The element and filters can access the comprehension variable.
+			collect(compScope, node.element)
+			for _, filter in node.filters do
+				collect(compScope, filter)
+			end
+			return
+		elseif kind == "Import" then
+			for _, item in node.names do
+				collectTarget(
+					scope,
+					AST.node("Name", node, {
+						id = item.alias or item.module,
+					}),
+					"plain"
+				)
+			end
+			return
+		elseif kind == "ImportFrom" then
+			for _, item in node.names do
+				collectTarget(
+					scope,
+					AST.node("Name", node, {
+						id = item.alias or item.name,
+					}),
+					"plain"
+				)
+			end
+			return
+		elseif kind == "Assign" then
+			for _, target in node.targets do
+				collectTarget(scope, target, "plain")
+			end
+		elseif kind == "AnnAssign" then
+			collectTarget(scope, node.target, "plain")
+		elseif kind == "AugAssign" and node.target.kind == "Name" then
+			collectTarget(scope, node.target, "augmented")
+			local name = node.target.id
+			local owner = scope.globals[name] and moduleScope or scope
+			local binding = owner.bindings[name]
+			if binding and not binding.augmentedAt then
+				binding.augmentedAt = node
+			end
+		elseif kind == "For" then
+			for _, target in node.targets do
+				collectTarget(scope, target, "plain")
+			end
+		elseif kind == "With" then
+			for _, item in node.items do
+				if item.target then
+					collectTarget(scope, item.target, "plain")
+				end
+			end
+		elseif kind == "Try" then
+			for _, handler in node.handlers do
+				if handler.name then
+					collectTarget(scope, handler.name, "plain")
+				end
+			end
+		end
+		AST.children(node, function(child)
+			collect(scope, child)
+		end)
+	end
+	
+
+	for _, statement in module.body do
+		declarations(moduleScope, statement)
+	end
+	for _, statement in module.body do
+		collect(moduleScope, statement)
+	end
+
+	for _, scope in allScopes do
+		for name, node in scope.nonlocals do
+			local parent = scope.parent
+			while parent and parent.kind ~= "module" and not parent.bindings[name] do
+				parent = parent.parent
+			end
+			if not parent or parent.kind == "module" then
+				diagnostics.error("SyntaxError", "no binding for nonlocal '" .. name .. "' found", node)
+			end
+		end
+		for _, binding in scope.order do
+			if binding.augmented and not binding.plain and not binding.isParam then
+				local hint = scope.kind == "module" and "" or " (to change a module-level variable add 'global " .. binding.name .. "')"
+				diagnostics.error("UnboundLocalError", "'" .. binding.name .. "' is updated before it has a value" .. hint, binding.augmentedAt)
+			end
+		end
+	end
+
+	---------------------------------------------------------------- pass 2: resolve uses in source order
+
+	local activeLoops = {} -- binding -> count of enclosing `for` / `except` blocks that own it
+	local warned = {}
+
+	local function resolve(scope, name)
+		if scope.globals[name] then
+			return moduleScope.bindings[name]
+		end
+		local current = scope
+		if scope.nonlocals[name] then
+			current = scope.parent
+		end
+		while current do
+			if current.bindings[name] then
+				return current.bindings[name]
+			end
+			current = current.parent
+		end
+		return nil
+	end
+
+	local function use(scope, node, declaringStatement)
+		local binding = resolve(scope, node.id)
+		if not binding then
+			if Analyzer.BUILTINS[node.id] then
+				result.kind[node] = "builtin"
+			else
+				result.kind[node] = "global"
+				if not Analyzer.GLOBALS[node.id] and not warned[node.id] then
+					warned[node.id] = true
+					local hint = (node.id == "true" or node.id == "false") and " (use True / False)"
+						or (node.id == "nil" or node.id == "null") and " (use None)" or ""
+					diagnostics.warn("'" .. node.id .. "' is never defined in this script" .. hint, node)
+				end
+			end
+			return
+		end
+		result.kind[node] = "local"
+		result.binding[node] = binding
+		if binding.first == nil then
+			if declaringStatement and binding.scope == scope and not binding.isParam then
+				binding.first = declaringStatement
+			else
+				binding.first = false
+			end
+		end
+		if not activeLoops[binding] then
+			binding.loopOnly = false
+		end
+	end
+
+	local visit
+
+	local function visitFunction(node)
+		local scope = result.scopes[node]
+		for _, param in node.params do
+			if param.default then
+				visit(scope, param.default)
+			end
+		end
+		if node.kind == "Lambda" then
+			visit(scope, node.body)
+		else
+			for _, statement in node.body do
+				visit(scope, statement, true)
+			end
+		end
+	end
+
+	local function asName(node, id)
+		return AST.node("Name", node, { id = id })
+	end
+
+	-- `topLevel` marks statements written directly in the scope's body.
+	function visit(scope, node, topLevel)
+		for _, decorator in node.decorators or {} do
+			visit(scope, decorator)
+		end
+		local kind = node.kind
+		if kind == "Name" then
+			use(scope, node)
+		elseif kind == "Assign" then
+			visit(scope, node.value)
+			local single = topLevel and #node.targets == 1
+			for _, target in node.targets do
+				if target.kind == "Name" then
+					use(scope, target, single and node or nil)
+				elseif target.kind == "Tuple" or target.kind == "List" then
+					for _, entry in target.elements do
+						local element = if entry.kind == "Starred" then entry.value else entry
+						if element.kind == "Name" then
+							use(scope, element, single and node or nil)
+						else
+							visit(scope, element)
+						end
+					end
+				else
+					visit(scope, target)
+				end
+			end
+		elseif kind == "AnnAssign" then
+			visit(scope, node.annotation)
+
+			if node.value then
+				visit(scope, node.value)
+				if node.target.kind == "Name" then
+					use(scope, node.target, topLevel and node or nil)
+				end
+			end
+		elseif kind == "FunctionDef" then
+			local name = asName(node, node.name)
+			use(scope, name, topLevel and node or nil)
+			result.binding[node] = result.binding[name]
+			local signature = {}
+			for _, param in node.params do
+				table.insert(signature, {
+					name = param.id,
+					default = param.default ~= nil,
+				})
+			end
+			local binding = result.binding[node]
+			if binding then
+				result.functionSignatures[binding] = signature
+			end
+			visitFunction(node)
+		elseif kind == "Lambda" then
+			visitFunction(node)
+		elseif kind == "ClassDef" then
+			if node.base then
+				visit(scope, node.base)
+			end
+			local name = asName(node, node.name)
+			use(scope, name, topLevel and node or nil)
+			result.binding[node] = result.binding[name]
+			for _, statement in node.body do
+				if statement.kind == "FunctionDef" then
+					visitFunction(statement)
+				elseif statement.kind == "Assign" then
+					visit(scope, statement.value)
+				end
+			end
+		elseif kind == "ListComp" or kind == "GeneratorExp" then
+			-- The iterable is evaluated outside the comprehension scope.
+			visit(scope, node.iter)
+
+			local compScope = result.scopes[node]
+			for _, target in node.targets do
+				use(compScope, target)
+			end
+
+			visit(compScope, node.element)
+			for _, filter in node.filters do
+				visit(compScope, filter)
+			end
+		elseif kind == "For" then
+			visit(scope, node.iter)
+			local owned = {}
+			for _, target in node.targets do
+				local binding = resolve(scope, target.id)
+				if binding then
+					activeLoops[binding] = (activeLoops[binding] or 0) + 1
+					table.insert(owned, binding)
+				end
+				use(scope, target)
+			end
+			for _, statement in node.body do
+				visit(scope, statement)
+			end
+			for _, binding in owned do
+				activeLoops[binding] = activeLoops[binding] > 1 and activeLoops[binding] - 1 or nil
+			end
+		elseif kind == "Try" then
+			for _, statement in node.body do
+				visit(scope, statement)
+			end
+			for _, handler in node.handlers do
+				if handler.types then
+					visit(scope, handler.types)
+				end
+				local binding = handler.name and resolve(scope, handler.name.id)
+				if binding then
+					activeLoops[binding] = (activeLoops[binding] or 0) + 1
+					use(scope, handler.name)
+				end
+				for _, statement in handler.body do
+					visit(scope, statement)
+				end
+				if binding then
+					activeLoops[binding] = activeLoops[binding] > 1 and activeLoops[binding] - 1 or nil
+				end
+			end
+			for _, statement in node.orelse or {} do
+				visit(scope, statement)
+			end
+			for _, statement in node.finalbody or {} do
+				visit(scope, statement)
+			end
+		elseif kind == "If" then
+			for _, branch in node.branches do
+				visit(scope, branch.test)
+				for _, statement in branch.body do
+					visit(scope, statement)
+				end
+			end
+			for _, statement in node.orelse or {} do
+				visit(scope, statement)
+			end
+		elseif kind == "While" then
+			visit(scope, node.test)
+			for _, statement in node.body do
+				visit(scope, statement)
+			end
+		elseif kind == "AugAssign" then
+			visit(scope, node.value)
+			visit(scope, node.target)
+		elseif kind == "ExprStatement" then
+			visit(scope, node.value)
+		else
+			AST.children(node, function(child)
+				visit(scope, child)
+			end)
+		end
+	end
+
+	for _, statement in module.body do
+		visit(moduleScope, statement, true)
+	end
+
+	---------------------------------------------------------------- decide declarations
+
+	-- A statement may declare with `local` only if it is the first use of every name it assigns.
+	local statements = {}
+	for _, scope in allScopes do
+		for _, binding in scope.order do
+			if binding.first and not binding.loopOnly then
+				statements[binding.first] = statements[binding.first] or {}
+				table.insert(statements[binding.first], binding)
+			end
+		end
+	end
+	for statement, bindings in statements do
+		local needed = 1
+		if statement.kind == "Assign" then
+			local target = statement.targets[1]
+			if target.elements then
+				needed = 0
+				local seen = {}
+				for _, element in target.elements do
+					if element.kind ~= "Name" then
+						needed = math.huge
+					elseif not seen[element.id] then
+						seen[element.id] = true
+						needed += 1
+					end
+				end
+			end
+		end
+		if #bindings == needed then
+			result.inline[statement] = true
+			for _, binding in bindings do
+				binding.inline = true
+			end
+		end
+	end
+	for _, scope in allScopes do
+		scope.hoisted = {}
+		for _, binding in scope.order do
+			if not binding.isParam and not binding.inline and not binding.loopOnly then
+				table.insert(scope.hoisted, binding.name)
+			end
+		end
+		if #scope.order > 190 then
+			diagnostics.error("SyntaxError", "too many variables in one scope (Luau allows about 200)", scope.node)
+		end
+	end
+
+	return result
+end
+
+return Analyzer

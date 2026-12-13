@@ -1,0 +1,400 @@
+-- Lexer: source text -> token list, including INDENT / DEDENT / NEWLINE.
+local AST = require(script.Parent.AST)
+
+local Lexer = {}
+
+local KEYWORDS = {}
+for word in string.gmatch([[False None True and as assert async await break class continue def del
+	elif else except finally for from global if import in is lambda nonlocal not or pass raise
+	return try while with yield]], "%a+") do
+	KEYWORDS[word] = true
+end
+
+-- Longest operators first.
+local OPERATORS = {
+	"**=", "//=", "<<=", ">>=",
+	"**", "//", "<<", ">>", "<=", ">=", "==", "!=", "->", ":=",
+	"+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "@=",
+	"+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "[", "]", "{", "}",
+	",", ":", ".", ";", "@", "&", "|", "^", "~",
+}
+
+local OPENERS = { ["("] = ")", ["["] = "]", ["{"] = "}" }
+local CLOSERS = { [")"] = true, ["]"] = true, ["}"] = true }
+
+local SIMPLE_ESCAPES = {
+	n = "\n", t = "\t", r = "\r", a = "\a", b = "\b", f = "\f", v = "\v",
+	["\\"] = "\\", ["'"] = "'", ['"'] = '"',
+}
+
+-- options (used for expressions inside f-strings): { line, col, expression = true }
+function Lexer.tokenize(source, options)
+	options = options or {}
+	source = string.gsub(source, "\r\n?", "\n")
+	if string.sub(source, 1, 3) == "\239\187\191" then
+		source = string.sub(source, 4)
+	end
+
+	local tokens = {}
+	local pos = 1
+	local line = options.line or 1
+	local col = options.col or 1
+	local length = #source
+	local brackets = {} -- stack of { char, line, col }
+	local indents = { "" }
+	local atLineStart = not options.expression
+	local spaceBefore = false
+
+	local function peek(offset)
+		local i = pos + (offset or 0)
+		return string.sub(source, i, i)
+	end
+
+	local function advance(count)
+		for _ = 1, count or 1 do
+			local byte = string.byte(source, pos)
+			if byte == nil then
+				return
+			end
+			if byte == 10 then
+				line += 1
+				col = 1
+			elseif byte < 128 or byte >= 192 then -- skip UTF-8 continuation bytes
+				col += 1
+			end
+			pos += 1
+		end
+	end
+
+	local function add(kind, value, startLine, startCol)
+		local token = {
+			type = kind,
+			value = value,
+			line = startLine or line,
+			col = startCol or col,
+			spaceBefore = spaceBefore,
+		}
+		table.insert(tokens, token)
+		spaceBefore = false
+		return token
+	end
+
+	local function fail(message, l, c, errorType)
+		AST.fail(errorType or "SyntaxError", message, l or line, c or col)
+	end
+
+	local function handleIndentation()
+		local whitespace = string.match(source, "^[ \t\f]*", pos)
+		local nextChar = peek(#whitespace)
+		if nextChar == "\n" or nextChar == "#" or nextChar == "" then
+			advance(#whitespace) -- blank and comment-only lines never affect indentation
+			return
+		end
+		advance(#whitespace)
+		atLineStart = false
+
+		local current = indents[#indents]
+		if whitespace == current then
+			return
+		end
+		if #whitespace > #current and string.sub(whitespace, 1, #current) == current then
+			table.insert(indents, whitespace)
+			add("INDENT", whitespace)
+			return
+		end
+		while #indents > 1 and #indents[#indents] > #whitespace do
+			table.remove(indents)
+			add("DEDENT", "")
+		end
+		local top = indents[#indents]
+		if top ~= whitespace then
+			local mixed = string.find(whitespace, "\t") and string.find(current, " ")
+				or string.find(whitespace, " ") and string.find(current, "\t")
+			if mixed then
+				fail("inconsistent use of tabs and spaces in indentation", line, col, "IndentationError")
+			end
+			fail("unindent does not match any outer indentation level", line, col, "IndentationError")
+		end
+	end
+
+	local function readEscape(output, startLine, startCol)
+		-- pos is at the backslash
+		advance()
+		local c = peek()
+		if SIMPLE_ESCAPES[c] then
+			table.insert(output, SIMPLE_ESCAPES[c])
+			advance()
+		elseif c == "\n" then
+			advance()
+		elseif string.match(c, "[0-7]") then
+			local digits = string.match(source, "^[0-7][0-7]?[0-7]?", pos)
+			table.insert(output, utf8.char(tonumber(digits, 8)))
+			advance(#digits)
+		elseif c == "x" or c == "u" or c == "U" then
+			local width = c == "x" and 2 or c == "u" and 4 or 8
+			advance()
+			local digits = string.sub(source, pos, pos + width - 1)
+			local code = #digits == width and string.match(digits, "^%x+$") and tonumber(digits, 16)
+			if not code or code > 0x10FFFF then
+				fail("invalid \\" .. c .. " escape in string", startLine, startCol)
+			end
+			table.insert(output, utf8.char(code))
+			advance(width)
+		elseif c == "N" then
+			fail("\\N{...} escapes are not supported", startLine, startCol)
+		else
+			table.insert(output, "\\") -- unknown escapes are kept literally, like Python
+		end
+	end
+
+	local function readString(prefix, startLine, startCol)
+		local quote = peek()
+		local triple = peek(1) == quote and peek(2) == quote
+		local delimiter = triple and string.rep(quote, 3) or quote
+		advance(#delimiter)
+
+		local isRaw = string.find(prefix, "r") ~= nil
+		local isFormat = string.find(prefix, "f") ~= nil
+		local parts = {}
+		local buffer = {}
+
+		local function flush()
+			if #buffer > 0 then
+				table.insert(parts, { kind = "text", value = table.concat(buffer) })
+				table.clear(buffer)
+			end
+		end
+
+		local function readField()
+			advance() -- {
+			local exprLine, exprCol, start = line, col, pos
+			local depth, innerQuote = 0, nil
+			while true do
+				local c = peek()
+				if c == "" or (c == "\n" and not triple) then
+					fail("unterminated expression in f-string", exprLine, exprCol)
+				end
+				if innerQuote then
+					if c == innerQuote then
+						innerQuote = nil
+					elseif c == "\\" then
+						advance()
+					end
+				elseif c == "'" or c == '"' then
+					innerQuote = c
+				elseif OPENERS[c] then
+					depth += 1
+				elseif depth > 0 and CLOSERS[c] then
+					depth -= 1
+				elseif depth == 0 and (c == "}" or c == ":" or (c == "!" and peek(1) ~= "=")) then
+					break
+				end
+				advance()
+			end
+			local expression = string.sub(source, start, pos - 1)
+			if string.match(expression, "^%s*$") then
+				fail("empty expression in f-string", exprLine, exprCol)
+			end
+			if string.match(expression, "[^=!<>]=%s*$") then
+				fail("the f\"{value=}\" form is not supported", exprLine, exprCol)
+			end
+			if peek() == "!" then
+				advance()
+				if peek() ~= "s" then
+					fail("only the !s conversion is supported in f-strings")
+				end
+				advance()
+			end
+			local spec = nil
+			if peek() == ":" then
+				advance()
+				local specStart = pos
+				while peek() ~= "}" do
+					if peek() == "" or peek() == quote or peek() == "\n" then
+						fail("unterminated format specifier in f-string", exprLine, exprCol)
+					end
+					if peek() == "{" then
+						fail("nested fields in f-string format specifiers are not supported")
+					end
+					advance()
+				end
+				spec = string.sub(source, specStart, pos - 1)
+			end
+			if peek() ~= "}" then
+				fail("expected '}' in f-string", exprLine, exprCol)
+			end
+			advance()
+			table.insert(parts, { kind = "expr", source = expression, line = exprLine, col = exprCol, spec = spec })
+		end
+
+		while true do
+			local c = peek()
+			if c == "" or (c == "\n" and not triple) then
+				fail("unterminated string", startLine, startCol)
+			end
+			if string.sub(source, pos, pos + #delimiter - 1) == delimiter then
+				advance(#delimiter)
+				break
+			end
+			if c == "\\" then
+				if isRaw then
+					table.insert(buffer, c)
+					advance()
+					if peek() ~= "" then
+						table.insert(buffer, peek())
+						advance()
+					end
+				else
+					readEscape(buffer, startLine, startCol)
+				end
+			elseif isFormat and (c == "{" or c == "}") then
+				if peek(1) == c then
+					table.insert(buffer, c)
+					advance(2)
+				elseif c == "{" then
+					flush()
+					readField()
+				else
+					fail("single '}' is not allowed in an f-string")
+				end
+			else
+				table.insert(buffer, c)
+				advance()
+			end
+		end
+		flush()
+
+		if isFormat then
+			add("FSTRING", parts, startLine, startCol)
+		else
+			add("STRING", parts[1] and parts[1].value or "", startLine, startCol)
+		end
+	end
+
+	local function readNumber()
+		local startLine, startCol = line, col
+		local text = string.match(source, "^0[xX][%x_]+", pos)
+			or string.match(source, "^0[bB][01_]+", pos)
+		if not text then
+			if string.match(source, "^0[oO]", pos) then
+				fail("octal literals are not supported")
+			end
+			text = string.match(source, "^%d[%d_]*", pos) or ""
+			local fraction = string.match(source, "^%.[%d_]*", pos + #text)
+			if fraction then
+				text ..= fraction
+			end
+			local exponent = string.match(source, "^[eE][%+%-]?%d[%d_]*", pos + #text)
+			if exponent then
+				text ..= exponent
+			end
+			if string.match(text, "^0[%d_]*[1-9]") and not string.find(text, "[%.eE]") then
+				fail("leading zeros are not allowed in integers", startLine, startCol)
+			end
+		end
+		advance(#text)
+		if string.match(peek(), "[%a_\128-\255]") then
+			fail("invalid number literal", startLine, startCol)
+		end
+		if string.find(text, "__") or string.sub(text, -1) == "_" then
+			fail("invalid underscore in number literal", startLine, startCol)
+		end
+		add("NUMBER", text, startLine, startCol)
+	end
+
+	while pos <= length do
+		if atLineStart and #brackets == 0 then
+			handleIndentation()
+			if atLineStart then
+				-- blank or comment line: consume the rest of it
+				local rest = string.match(source, "^[^\n]*", pos)
+				advance(#rest + 1)
+				continue
+			end
+		end
+
+		local c = peek()
+		if c == " " or c == "\t" or c == "\f" then
+			spaceBefore = true
+			advance()
+		elseif c == "#" then
+			advance(#string.match(source, "^[^\n]*", pos))
+		elseif c == "\n" then
+			if #brackets == 0 and not options.expression then
+				local last = tokens[#tokens]
+				if last and last.type ~= "NEWLINE" and last.type ~= "INDENT" and last.type ~= "DEDENT" then
+					add("NEWLINE", "")
+				end
+				atLineStart = true
+			end
+			spaceBefore = true
+			advance()
+		elseif c == "\\" then
+			if peek(1) ~= "\n" then
+				fail("unexpected character after line continuation character")
+			end
+			advance(2)
+			spaceBefore = true
+		elseif string.match(c, "%d") or (c == "." and string.match(peek(1), "%d")) then
+			readNumber()
+		elseif string.match(c, "[%a_]") then
+			local startLine, startCol = line, col
+			local word = string.match(source, "^[%a_][%w_]*", pos)
+			advance(#word)
+			local lower = string.lower(word)
+			if (peek() == '"' or peek() == "'") and (lower == "r" or lower == "f" or lower == "rf" or lower == "fr") then
+				readString(lower, startLine, startCol)
+			elseif (peek() == '"' or peek() == "'") and (lower == "b" or lower == "br" or lower == "rb" or lower == "u") then
+				fail("'" .. word .. "' string prefixes are not supported", startLine, startCol)
+			elseif string.match(peek(), "[\128-\255]") then
+				fail("only ASCII letters, digits and '_' are allowed in names")
+			else
+				add(KEYWORDS[word] and "KEYWORD" or "NAME", word, startLine, startCol)
+			end
+		elseif c == '"' or c == "'" then
+			readString("", line, col)
+		else
+			local matched = nil
+			for _, operator in OPERATORS do
+				if string.sub(source, pos, pos + #operator - 1) == operator then
+					matched = operator
+					break
+				end
+			end
+			if not matched then
+				local character = string.match(source, "^" .. utf8.charpattern, pos) or c
+				local code = utf8.codepoint(character, 1, 1, true)
+				fail(string.format("invalid character '%s' (U+%04X)", character, code))
+			end
+			if OPENERS[matched] then
+				table.insert(brackets, { char = matched, line = line, col = col })
+			elseif CLOSERS[matched] then
+				local open = table.remove(brackets)
+				if not open then
+					fail("unmatched '" .. matched .. "'")
+				elseif OPENERS[open.char] ~= matched then
+					fail("'" .. matched .. "' does not match '" .. open.char .. "' opened on line " .. open.line)
+				end
+			end
+			add("OP", matched)
+			advance(#matched)
+		end
+	end
+
+	if #brackets > 0 then
+		local open = brackets[#brackets]
+		fail("'" .. open.char .. "' was never closed", open.line, open.col)
+	end
+	local last = tokens[#tokens]
+	if last and last.type ~= "NEWLINE" and last.type ~= "DEDENT" and not options.expression then
+		add("NEWLINE", "")
+	end
+	while #indents > 1 do
+		table.remove(indents)
+		add("DEDENT", "")
+	end
+	add("EOF", "")
+	return tokens
+end
+
+return Lexer

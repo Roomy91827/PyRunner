@@ -1,0 +1,443 @@
+-- Coroutines: generators, coroutine objects and a small asyncio event loop.
+-- A generator is an ordinary interpreter iterator (a function returning the next stored item, or nil
+-- when finished), so every loop and builtin that accepts iterators accepts generators.
+return function(ctx)
+	local S, py, fail, iterators = ctx.S, ctx.py, ctx.fail, ctx.iterators
+	local states = setmetatable({}, { __mode = "k" })
+	local Coroutines = {}
+
+	-- Runs the generator until it yields or returns. Returns finished, value.
+	local function resume(state, message)
+		if state.finished then return true, nil end
+		if state.running then fail("ValueError: generator already executing") end
+		state.running, state.started = true, true
+		local depth, handling = S.depth, S.handling
+		if depth >= ctx.maxDepth then
+			state.running = false
+			fail("RecursionError: maximum recursion depth exceeded")
+		end
+		S.depth, S.handling = depth + 1, state.handling
+		state.box = nil
+		coroutine.resume(state.thread, message)
+		-- An empty box means the code is waiting on the engine (task.wait and friends).
+		while state.box == nil and coroutine.status(state.thread) ~= "dead" do task.wait() end
+		S.depth, S.handling = depth, handling
+		state.running = false
+		local box = state.box
+		if box == nil then
+			state.finished = true
+			fail("RuntimeError: generator stopped unexpectedly")
+		end
+		if box.error ~= nil then
+			state.finished = true
+			error(box.error, 0)
+		end
+		if box.done then
+			state.finished, state.result = true, box.value
+			return true, box.value
+		end
+		return false, box.value
+	end
+
+	-- kind is "generator" or "coroutine"; body(suspend) returns the return value.
+	function Coroutines.create(kind, body)
+		local state = { handling = {}, kind = kind }
+		local function suspend(value)
+			state.box = { value = value }
+			local message = coroutine.yield()
+			if message.throw then ctx.throw(message.throw) end
+			return message.send
+		end
+		state.suspend = suspend
+		state.thread = coroutine.create(function(message)
+			local ok, result = pcall(function()
+				if message.throw then ctx.throw(message.throw) end
+				return body(suspend)
+			end)
+			state.box = if ok then { done = true, value = result } else { error = result }
+		end)
+		local function iterator()
+			local finished, value = resume(state, {})
+			if finished then return nil end
+			return py.store(value)
+		end
+		iterators[iterator] = kind
+		states[iterator] = state
+		return iterator
+	end
+
+	function Coroutines.result(iterator)
+		local state = states[iterator]
+		return state and state.result
+	end
+
+	local function send(state, message)
+		local finished, value = resume(state, message)
+		if finished then
+			if value == nil then ctx.failWith("StopIteration") end
+			ctx.failWith("StopIteration", value)
+		end
+		return value
+	end
+
+	-- send / throw / close
+	function Coroutines.method(iterator, name)
+		local state = states[iterator]
+		if not state then return nil end
+		if name == "send" then
+			return function(value)
+				if not state.started and value ~= nil then fail("TypeError: can't send non-None value to a just-started generator") end
+				return send(state, { send = value })
+			end
+		elseif name == "throw" then
+			return function(value) return send(state, { throw = ctx.asException(value) }) end
+		elseif name == "close" then
+			return function()
+				if not state.started or state.finished then
+					state.finished = true
+					return
+				end
+				local ok, finished = pcall(resume, state, { throw = ctx.newException("GeneratorExit") })
+				if not ok then
+					if type(finished) == "table" and finished.exc and ctx.isA(finished.exc, "GeneratorExit") then return end
+					error(finished, 0)
+				elseif not finished then
+					fail("RuntimeError: generator ignored GeneratorExit")
+				end
+			end
+		end
+		return nil
+	end
+
+	-- `yield from` and `await`: forwards yields, sent values and thrown exceptions to the inner one.
+	function Coroutines.delegate(inner, outerSuspend)
+		local state = states[inner]
+		local message = {}
+		while true do
+			local finished, value = resume(state, message)
+			if finished then return value end
+			local ok, sent = pcall(outerSuspend, value)
+			if ok then
+				message = { send = sent }
+			else
+				if type(sent) ~= "table" or not sent.exc then error(sent, 0) end
+				message = { throw = sent.exc }
+			end
+		end
+	end
+
+	---------------------------------------------------------------- async generators
+
+	-- `async def` with `yield`, and generator expressions that await. The body suspends both to
+	-- await (passed on to the event loop) and to yield ({ yielded = true }, which ends one __anext__).
+	function Coroutines.asyncGenerator(body)
+		local inner = Coroutines.create("coroutine", body)
+		local state = states[inner]
+
+		local function step(first)
+			return Coroutines.create("coroutine", function(suspend)
+				local message = first
+				while true do
+					local finished, value = resume(state, message)
+					if finished then ctx.failWith("StopAsyncIteration") end
+					if type(value) == "table" and value.yielded then return value.value end
+					local ok, sent = pcall(suspend, value)
+					if ok then
+						message = { send = sent }
+					else
+						if type(sent) ~= "table" or not sent.exc then error(sent, 0) end
+						message = { throw = sent.exc }
+					end
+				end
+			end)
+		end
+
+		local generator
+		generator = function() fail("TypeError: 'async_generator' object is not iterable (use 'async for')") end
+		iterators[generator] = "async_generator"
+		py.fnAttributes[generator] = {
+			__aiter__ = function() return generator end,
+			__anext__ = function() return step({}) end,
+			asend = function(value) return step({ send = value }) end,
+			athrow = function(value) return step({ throw = ctx.asException(value) }) end,
+			aclose = function()
+				return Coroutines.create("coroutine", function(suspend)
+					if not state.started or state.finished then
+						state.finished = true
+						return nil
+					end
+					local ok, problem = pcall(Coroutines.await, step({ throw = ctx.newException("GeneratorExit") }), suspend)
+					if ok then fail("RuntimeError: async generator ignored GeneratorExit") end
+					if type(problem) == "table" and problem.exc
+						and (ctx.isA(problem.exc, "GeneratorExit") or ctx.isA(problem.exc, "StopAsyncIteration")) then
+						return nil
+					end
+					error(problem, 0)
+				end)
+			end,
+		}
+		return generator
+	end
+
+	---------------------------------------------------------------- asyncio
+
+	-- A suspended task hands the loop one of:
+	--   { sleep = seconds }
+	--   { ready = function, deadline = time?, awaiting = { records }? }
+	local loop = nil
+	local tasks = setmetatable({}, { __mode = "k" }) -- Python Task objects -> record
+
+	local current = nil -- the record of the task being advanced
+	local finishedCount = 0 -- numbers tasks in the order they finish
+
+	local function cancel(record)
+		if record.done then return false end
+		record.cancel = true
+		-- as in Python, cancelling a task also cancels the task it is awaiting
+		for _, other in record.awaiting or {} do cancel(other) end
+		return true
+	end
+
+	local function isCancelled(record)
+		return record.error ~= nil and ctx.isA(record.error.exc, "CancelledError")
+	end
+
+	local function outcome(record)
+		if record.error then error(record.error, 0) end
+		return record.result
+	end
+
+	local function createTask(awaitable)
+		if not loop then fail("RuntimeError: no running event loop") end
+		if tasks[awaitable] then return awaitable end
+		if iterators[awaitable] ~= "coroutine" then fail("TypeError: a coroutine was expected") end
+		local record = { coroutine = awaitable }
+		local handle
+		handle = { __ismodule = true, attrs = {
+			done = function() return record.done == true end,
+			cancel = function() return cancel(record) end,
+			_order = function() return record.order end,
+			cancelled = function() return record.done == true and isCancelled(record) end,
+			result = function()
+				if not record.done then fail("RuntimeError: result is not ready") end
+				return outcome(record)
+			end,
+			exception = function()
+				if not record.done then fail("RuntimeError: exception is not set") end
+				if isCancelled(record) then error(record.error, 0) end
+				return if record.error then record.error.exc else nil
+			end,
+		} }
+		tasks[handle] = record
+		record.handle = handle
+		table.insert(loop, record)
+		return handle
+	end
+
+	function Coroutines.isTask(value)
+		return type(value) == "table" and tasks[value] ~= nil
+	end
+
+	local function waitFor(record, suspend)
+		while not record.done do
+			suspend({ ready = function() return record.done == true end, awaiting = { record } })
+		end
+	end
+
+	function Coroutines.await(value, suspend)
+		if iterators[value] == "coroutine" then
+			if states[value].finished then fail("RuntimeError: cannot reuse an already awaited coroutine") end
+			return Coroutines.delegate(value, suspend)
+		end
+		local record = type(value) == "table" and tasks[value]
+		if not record then fail("TypeError: object can't be used in 'await' expression") end
+		waitFor(record, suspend)
+		return outcome(record)
+	end
+
+	-- Suspends until predicate() is true or `seconds` (optional) have passed.
+	-- asyncio's Lock, Queue, wait and friends are built on this.
+	function Coroutines.until_(predicate, seconds)
+		return Coroutines.create("coroutine", function(suspend)
+			local deadline = seconds ~= nil and os.clock() + ctx.toNumber(seconds) or nil
+			-- always give the loop one turn when there is a time limit, so timeout=0 works
+			if deadline and not predicate() then suspend({ ready = predicate, deadline = deadline }) end
+			while not predicate() and not (deadline and os.clock() >= deadline) do
+				suspend({ ready = predicate, deadline = deadline })
+			end
+			return nil
+		end)
+	end
+
+	function Coroutines.uncancel(handle)
+		local record = tasks[handle]
+		if record then record.cancel = false end
+	end
+
+	local function currentTask()
+		return current and current.handle
+	end
+
+	local function runnable(record, now)
+		if record.cancel then return true end
+		if record.ready then
+			return (record.deadline ~= nil and now >= record.deadline) or record.ready()
+		end
+		return record.wake == nil or now >= record.wake
+	end
+
+	local function advanceTask(record)
+		local message = {}
+		if record.cancel then
+			record.cancel = false
+			message.throw = ctx.newException("CancelledError")
+		end
+		record.ready, record.deadline, record.wake, record.awaiting = nil, nil, nil, nil
+		current = record
+		local good, finished, value = pcall(resume, states[record.coroutine], message)
+		current = nil
+		if not good then
+			if type(finished) == "table" and finished.fatal then error(finished, 0) end
+			local _, problem = ctx.exceptionOf(finished)
+			record.done, record.error = true, problem
+		elseif finished then
+			record.done, record.result = true, value
+		elseif type(value) == "table" and value.sleep then
+			record.wake = os.clock() + value.sleep
+		elseif type(value) == "table" then
+			record.ready, record.deadline, record.awaiting = value.ready, value.deadline, value.awaiting
+		end
+		if record.done then
+			finishedCount += 1
+			record.order = finishedCount
+		end
+	end
+
+	local function run(main)
+		if loop then fail("RuntimeError: asyncio.run() cannot be called from a running event loop") end
+		if iterators[main] ~= "coroutine" then fail("ValueError: a coroutine was expected") end
+		loop = {}
+		local ok, result = pcall(function()
+			local first = tasks[createTask(main)]
+			local closing = false
+			while true do
+				if first.done then
+					-- like Python: whatever is still running is cancelled, so its finally blocks run
+					local pending = false
+					for _, record in loop do
+						if not record.done then
+							pending = true
+							if not closing then cancel(record) end
+						end
+					end
+					if not pending then break end
+					closing = true
+				end
+				local ran, nearest = false, math.huge
+				for _, record in loop do
+					if record.done then continue end
+					if runnable(record, os.clock()) then
+						ran = true
+						advanceTask(record)
+					else
+						nearest = math.min(nearest, record.wake or record.deadline or math.huge)
+					end
+				end
+				if not ran then
+					if nearest == math.huge then fail("RuntimeError: every task is waiting and nothing can wake them (deadlock)") end
+					if S.noYield > 0 then fail("RuntimeError: cannot wait here") end
+					task.wait(math.min(math.max(nearest - os.clock(), 0), 0.1))
+				end
+				if S.stopped then ctx.stop() end
+			end
+			return outcome(first)
+		end)
+		loop = nil
+		if not ok then error(result, 0) end
+		return result
+	end
+
+	-- the arguments of a function called as fn(args, kw)
+	local function unpackArguments(args, kw, fname, names)
+		local values = {}
+		if args.n > #names then fail("TypeError: " .. fname .. "() takes too many arguments") end
+		for i = 1, args.n do values[names[i]] = args[i] end
+		for name, value in kw do
+			if not table.find(names, name) then fail("TypeError: " .. fname .. "() got an unexpected keyword argument '" .. name .. "'") end
+			values[name] = py.load(value)
+		end
+		return values
+	end
+
+	local function sleep(args, kw)
+		local a = unpackArguments(args, kw, "sleep", { "delay", "result" })
+		local seconds = ctx.toNumber(a.delay or 0)
+		return Coroutines.create("coroutine", function(suspend)
+			suspend({ sleep = seconds })
+			return a.result
+		end)
+	end
+
+	local function gather(args, kw)
+		local returnExceptions = false
+		for name, value in kw do
+			if name ~= "return_exceptions" then fail("TypeError: gather() got an unexpected keyword argument '" .. name .. "'") end
+			returnExceptions = py.truthy(py.load(value))
+		end
+		return Coroutines.create("coroutine", function(suspend)
+			local records = {}
+			for i = 1, args.n do records[i] = tasks[createTask(args[i])] end
+			-- true once everything has finished, or as soon as one fails
+			local function settled()
+				local all = true
+				for _, record in records do
+					if not record.done then all = false
+					elseif record.error and not returnExceptions then return true end
+				end
+				return all
+			end
+			while not settled() do suspend({ ready = settled, awaiting = records }) end
+			local results = {}
+			for i, record in records do
+				if record.done and record.error then
+					if not returnExceptions then error(record.error, 0) end
+					results[i] = py.store(record.error.exc)
+				else
+					results[i] = py.store(record.result)
+				end
+			end
+			return py.newList(results)
+		end)
+	end
+
+	local function waitForTimeout(args, kw)
+		local a = unpackArguments(args, kw, "wait_for", { "aw", "timeout" })
+		return Coroutines.create("coroutine", function(suspend)
+			local record = tasks[createTask(a.aw)]
+			local deadline = a.timeout ~= nil and os.clock() + ctx.toNumber(a.timeout) or nil
+			local function done() return record.done == true end
+			while not record.done and not (deadline and os.clock() >= deadline) do
+				suspend({ ready = done, deadline = deadline, awaiting = { record } })
+			end
+			if not record.done then
+				cancel(record)
+				waitFor(record, suspend)
+				if isCancelled(record) then ctx.failWith("TimeoutError") end
+			end
+			return outcome(record)
+		end)
+	end
+
+	for _, fn in { sleep, gather, waitForTimeout } do ctx.keyword(fn) end
+
+	Coroutines.asyncio = { __ismodule = true, attrs = {
+		run = run,
+		sleep = sleep,
+		gather = gather,
+		wait_for = waitForTimeout,
+		create_task = createTask,
+		current_task = currentTask,
+	} }
+
+	return Coroutines
+end

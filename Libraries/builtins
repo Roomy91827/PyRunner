@@ -1,0 +1,430 @@
+local _ = {}
+
+local Numbers = require(script.Parent.Parent.Numbers) -- only used to parse integer text
+
+local Runtime
+
+_.__signatures = {
+	str = {
+		{ name = "object", default = true },
+	},
+	
+	sum = {
+		{ name = "iterable" },
+		{ name = "start", default = true },
+	},	
+	
+	abs = {
+		{ name = "x" },
+	},
+	
+	oct = {
+		{ name = "x" },
+	},
+	
+	hex = {
+		{ name = "x" },
+	},
+	
+	bin = {
+		{ name = "x" },
+	},
+
+	len = {
+		{ name = "obj" },
+	},
+	
+	max = {
+		{ name = "iterable" },
+	},
+
+	min = {
+		{ name = "iterable" },
+	},
+
+	range = {
+		{ name = "start" },
+		{ name = "stop", default = true },
+		{ name = "step", default = true },
+	},
+
+	int = {
+		{ name = "x", default = true },
+	},
+
+	float = {
+		{ name = "x", default = true },
+	},
+
+	bool = {
+		{ name = "x", default = true },
+	},
+
+	list = {
+		{ name = "iterable", default = true },
+	},
+
+	tuple = {
+		{ name = "iterable", default = true },
+	},
+
+	dict = {
+		{ name = "mapping", default = true },
+	},
+
+	isinstance = {
+		{ name = "obj" },
+		{ name = "classinfo" },
+	},
+
+	enumerate = {
+		{ name = "iterable" },
+		{ name = "start", default = true },
+	},
+
+}
+
+local function formatIntegerBase(value, base, prefix)
+	if type(value) == "boolean" then
+		value = value and 1 or 0
+	elseif not Numbers.isBig(value) then
+		if type(value) ~= "number" or value % 1 ~= 0 then
+			Runtime.fail("TypeError: '" .. Runtime.typeName(value) .. "' object cannot be interpreted as an integer")
+		end
+	end
+
+	local digits = Numbers.toBase(value, base)
+
+	if string.sub(digits, 1, 1) == "-" then
+		return "-" .. prefix .. string.sub(digits, 2)
+	end
+
+	return prefix .. digits
+end
+
+function _.hex(x)
+	return formatIntegerBase(x, 16, "0x")
+end
+
+function _.bin(x)
+	return formatIntegerBase(x, 2, "0b")
+end
+
+function _.oct(x)
+	return formatIntegerBase(x, 8, "0o")
+end
+
+function _.Initialize(runtime)
+	Runtime = runtime
+end
+
+function _.abs(x)
+	if type(x) ~= "number" then
+		Runtime.fail("TypeError: bad operand type for abs(): '" .. Runtime.typeName(x) .. "'")
+	end
+
+	return math.abs(x)
+end
+
+function _.str(value)
+	if value == nil then
+		return "None"
+	end
+	if type(value) == "function" then
+		local name = _.__typenames[value]
+		if name then
+			return "<class '" .. name .. "'>"
+		end
+	end
+	return Runtime.represent(value, {}, false)
+end
+
+local function getValues(...)
+	local Arguments = {...}
+
+	if #Arguments == 1 then
+		local Value = Arguments[1]
+
+		if type(Value) == "table" then
+			local Values = {}
+
+			for _, Item in Runtime.iter(Value) do
+				table.insert(Values, Item)
+			end
+
+			return Values
+		end
+
+		Runtime.fail("TypeError: object is not iterable")
+	end
+
+	return Arguments
+end
+
+function _.min(...)
+	local Values = getValues(...)
+
+	if #Values == 0 then
+		Runtime.fail("ValueError: min() arg is an empty sequence")
+	end
+
+	local Result = Values[1]
+
+	for Index = 2, #Values do
+		if Values[Index] < Result then
+			Result = Values[Index]
+		end
+	end
+
+	return Result
+end
+
+function _.max(...)
+	local Values = getValues(...)
+
+	if #Values == 0 then
+		Runtime.fail("ValueError: max() arg is an empty sequence")
+	end
+
+	local Result = Values[1]
+
+	for Index = 2, #Values do
+		if Values[Index] > Result then
+			Result = Values[Index]
+		end
+	end
+
+	return Result
+end
+
+function _.len(value)
+	if type(value) == "string" then
+		return utf8.len(value) or #value
+	elseif type(value) ~= "table" then
+		Runtime.fail("TypeError: object of type '" .. Runtime.typeName(value) .. "' has no len()")
+	end
+
+	if getmetatable(value) == Runtime.SetMeta then
+		return #value.list
+	elseif getmetatable(value) == Runtime.ViewMeta then
+		value = value.dict
+	end
+
+	if Runtime.isList(value) or Runtime.isTuple(value) then
+		return #value
+	end
+
+	local count = 0
+	for _ in pairs(value) do
+		count += 1
+	end
+	return count
+end
+
+function _.range(start, stop, step)
+	if stop == nil then
+		start, stop = 0, start
+	end
+
+	step = step or 1
+
+	if step == 0 then
+		Runtime.fail("ValueError: range() step must not be zero")
+	end
+
+	local result = {}
+
+	for i = start, stop + (step > 0 and -1 or 1), step do
+		table.insert(result, i)
+	end
+
+	return Runtime.newList(result)
+end
+
+function _.int(value, base)
+	if value == nil then
+		return 0
+	elseif type(value) == "boolean" then
+		return value and 1 or 0
+	elseif Numbers.isBig(value) then
+		return value
+	elseif type(value) == "number" or Numbers.isBoxed(value) then
+		local x = Numbers.toNumber(value)
+		if x ~= x or math.abs(x) == math.huge then
+			Runtime.fail("ValueError: cannot convert float " .. Numbers.floatRepr(x) .. " to integer")
+		end
+		return Numbers.integer((math.modf(x)))
+	elseif type(value) == "string" then
+		local result = Numbers.parseInt(value, base)
+		if result ~= nil then
+			return result
+		end
+	end
+
+	Runtime.fail("ValueError: invalid literal for int(): " .. Runtime.represent(value, {}, true))
+	return 0
+end
+
+function _.float(value)
+	if value == nil then
+		return Numbers.float(0)
+	end
+
+	local number
+	if Numbers.isNumeric(value) then
+		number = Numbers.toNumber(value)
+	elseif type(value) == "string" then
+		local text = string.lower((string.gsub(value, "^%s*(.-)%s*$", "%1")))
+		local sign = if string.sub(text, 1, 1) == "-" then -1 else 1
+		local body = string.gsub(text, "^[%+%-]", "")
+		if body == "inf" or body == "infinity" then
+			number = sign * math.huge
+		elseif body == "nan" then
+			number = 0 / 0
+		elseif string.match(body, "^[%d%.]") and not string.match(body, "^0[xb]") then
+			number = tonumber((string.gsub(text, "_", "")))
+		end
+	end
+
+	if number == nil then
+		Runtime.fail("ValueError: could not convert to float: " .. Runtime.represent(value, {}, true))
+	end
+
+	return Numbers.float(number)
+end
+
+function _.bool(value)
+	return Runtime.truthy(value)
+end
+
+function _.list(value)
+	local result = {}
+
+	if value ~= nil then
+		for _, item in Runtime.iter(value) do
+			-- iter() decodes None to nil, so count positions to keep None elements.
+			result.n = (result.n or 0) + 1
+			result[result.n] = item
+		end
+	end
+
+	return Runtime.newList(result)
+end
+
+function _.tuple(value)
+	local result = {}
+
+	if value ~= nil then
+		for _, item in Runtime.iter(value) do
+			result.n = (result.n or 0) + 1
+			result[result.n] = item
+		end
+	end
+
+	return Runtime.newTuple(result)
+end
+
+function _.dict(value)
+	return Runtime.newDict(value and table.clone(value) or {})
+end
+
+local function makeSet(value, frozen)
+	local result = Runtime.newSet(frozen)
+	if value ~= nil then
+		for _, item in Runtime.iter(value) do
+			Runtime.setAdd(result, item)
+		end
+	end
+	return result
+end
+
+function _.set(value)
+	return makeSet(value, false)
+end
+
+function _.frozenset(value)
+	return makeSet(value, true)
+end
+
+function _.isinstance(value, class)
+	if type(class) == "table" and rawget(class, "__isobject") then
+		return true
+	elseif class == _.str then
+		return type(value) == "string"
+	elseif class == _.int then
+		return type(value) == "boolean" or Numbers.isBig(value) or (type(value) == "number" and value % 1 == 0)
+	elseif class == _.float then
+		return Numbers.isFloat(value)
+	elseif class == _.bool then
+		return type(value) == "boolean"
+	elseif class == _.list then
+		return Runtime.isList(value)
+	elseif class == _.tuple then
+		return Runtime.isTuple(value)
+	elseif class == _.set then
+		return type(value) == "table" and getmetatable(value) == Runtime.SetMeta and not value.frozen
+	elseif class == _.frozenset then
+		return type(value) == "table" and getmetatable(value) == Runtime.SetMeta and value.frozen
+	elseif class == _.dict then
+		local meta = type(value) == "table" and getmetatable(value)
+		return type(value) == "table" and (meta == Runtime.DictMeta or (meta == nil and not Runtime.isList(value)))
+	elseif type(class) == "table" and (Runtime.isList(class) or Runtime.isTuple(class)) then
+		for _, option in class do
+			if _.isinstance(value, option) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local meta = type(value) == "table" and getmetatable(value)
+	local current = meta and meta.__pyclass
+
+	while current do
+		if current == class then
+			return true
+		end
+		current = current.__parent
+	end
+
+	return false
+end
+
+function _.enumerate(value, start)
+	local result = {}
+
+	for index, item in Runtime.enum(value, start) do
+		table.insert(result, Runtime.newList({ n = 2, index, item }))
+	end
+
+	return Runtime.newList(result)
+end
+
+function _.sum(iterable, start)
+	local total = if start == nil then 0 else start
+
+	for _, value in Runtime.iter(iterable) do
+		if type(total) ~= "number" or type(value) ~= "number" then
+			Runtime.fail("TypeError: sum() requires numeric values")
+		end
+
+		total += value
+	end
+
+	return total
+end
+
+-- The builtin types are functions; this names them for type(x).__name__ and for printing a type.
+_.__typenames = {
+	[_.int] = "int",
+	[_.float] = "float",
+	[_.str] = "str",
+	[_.bool] = "bool",
+	[_.list] = "list",
+	[_.tuple] = "tuple",
+	[_.dict] = "dict",
+	[_.set] = "set",
+	[_.frozenset] = "frozenset",
+}
+
+return table.freeze(_)

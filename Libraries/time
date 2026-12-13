@@ -1,0 +1,473 @@
+
+local Time = {}
+
+local function GetTimestamp(Seconds)
+	return Seconds or os.time()
+end
+
+local function GetDate(Seconds, UTC)
+	return os.date(if UTC then "!*t" else "*t", GetTimestamp(Seconds))
+end
+
+local function MakeStruct(Date)
+	-- Lua wday is 1 (Sunday) .. 7 (Saturday); Python tm_wday is 0 (Monday) .. 6 (Sunday).
+	local Wday = (Date.wday - 2) % 7
+
+	local Result = {
+		Date.year,
+		Date.month,
+		Date.day,
+		Date.hour,
+		Date.min,
+		Date.sec,
+		Wday,
+		Date.yday,
+		Date.isdst,
+	}
+
+	Result.tm_year = Date.year
+	Result.tm_mon = Date.month
+	Result.tm_mday = Date.day
+	Result.tm_hour = Date.hour
+	Result.tm_min = Date.min
+	Result.tm_sec = Date.sec
+	Result.tm_wday = Wday
+	Result.tm_yday = Date.yday
+	Result.tm_isdst = Date.isdst
+
+	return Result
+end
+
+local function GetField(Date, Name, Index)
+	return Date[Name] or Date[Index]
+end
+
+local function ToDate(Date)
+	return {
+		year = GetField(Date, "tm_year", 1),
+		month = GetField(Date, "tm_mon", 2),
+		day = GetField(Date, "tm_mday", 3),
+		hour = GetField(Date, "tm_hour", 4),
+		min = GetField(Date, "tm_min", 5),
+		sec = GetField(Date, "tm_sec", 6),
+		-- isdst is deliberately omitted: os.time treats any truthy value
+		-- (including Python's -1 "unknown") as "daylight saving in effect".
+	}
+end
+
+local function GetOffset()
+	local Offset = os.date("%z")
+
+	if not Offset or Offset == "" then
+		return 0
+	end
+
+	local Sign = string.sub(Offset, 1, 1)
+	local Hours = tonumber(string.sub(Offset, 2, 3)) or 0
+	local Minutes = tonumber(string.sub(Offset, 4, 5)) or 0
+
+	local Value = Hours * 3600 + Minutes * 60
+
+	return if Sign == "-" then -Value else Value
+end
+
+local function GetTimezoneName()
+	return os.date("%Z") or "UTC"
+end
+
+-- os.time() interprets its table argument as UTC. To treat a struct_time
+-- as local time like Python does, shift by the UTC offset in effect at
+-- that instant (which varies with daylight saving, so it cannot use the
+-- current offset).
+local function StructToTimestamp(Date)
+	local Ts = os.time(ToDate(Date))
+	local Offset = os.time(os.date("*t", Ts)) - Ts
+	return Ts - Offset
+end
+
+local function RoundNanoseconds(Seconds)
+	return math.floor(Seconds * 1000000000)
+end
+
+-- Signatures
+
+Time.__signatures = {
+	asctime = {
+		{name = "t", default = true},
+	},
+	clock_getres = {
+		{name = "clk_id"},
+	},
+	clock_gettime = {
+		{name = "clk_id"},
+	},
+	ctime = {
+		{name = "secs", default = true},
+	},
+	get_clock_info = {
+		{name = "name"},
+	},
+	gmtime = {
+		{name = "secs", default = true},
+	},
+	localtime = {
+		{name = "secs", default = true},
+	},
+	mktime = {
+		{name = "t"},
+	},
+	sleep = {
+		{name = "secs"},
+	},
+	strftime = {
+		{name = "format"},
+		{name = "t", default = true},
+	},
+	strptime = {
+		{name = "string"},
+		{name = "format"},
+	},
+}
+
+-- Constants
+
+Time.CLOCK_REALTIME = 0
+Time.CLOCK_MONOTONIC = 1
+Time.CLOCK_PROCESS_CPUTIME_ID = 2
+Time.CLOCK_THREAD_CPUTIME_ID = 3
+
+Time.timezone = -GetOffset()
+Time.altzone = Time.timezone - 3600
+Time.daylight = 0
+Time.tzname = {
+	GetTimezoneName(),
+	"UTC",
+}
+
+Time._STRUCT_TM_ITEMS = 9
+
+-- Timestamp functions
+
+Time.time = function()
+	return os.time()
+end
+
+Time.time_ns = function()
+	return RoundNanoseconds(os.time())
+end
+
+-- Monotonic clock
+
+Time.monotonic = function()
+	return os.clock()
+end
+
+Time.monotonic_ns = function()
+	return RoundNanoseconds(os.clock())
+end
+
+-- Performance clock
+
+Time.perf_counter = function()
+	return os.clock()
+end
+
+Time.perf_counter_ns = function()
+	return RoundNanoseconds(os.clock())
+end
+
+-- Process clock approximation
+
+Time.process_time = function()
+	return os.clock()
+end
+
+Time.process_time_ns = function()
+	return RoundNanoseconds(os.clock())
+end
+
+-- Clock information
+
+Time.get_clock_info = function(Name)
+	local Clocks = {
+		time = {
+			implementation = "os.time",
+			monotonic = false,
+			adjustable = true,
+			resolution = 1,
+		},
+
+		monotonic = {
+			implementation = "os.clock",
+			monotonic = true,
+			adjustable = false,
+			resolution = 0.000001,
+		},
+
+		perf_counter = {
+			implementation = "os.clock",
+			monotonic = true,
+			adjustable = false,
+			resolution = 0.000001,
+		},
+
+		process_time = {
+			implementation = "os.clock (approximation)",
+			monotonic = true,
+			adjustable = false,
+			resolution = 0.000001,
+		},
+
+		thread_time = {
+			implementation = "os.clock (approximation)",
+			monotonic = true,
+			adjustable = false,
+			resolution = 0.000001,
+		},
+	}
+
+	local Result = Clocks[Name]
+
+	assert(Result, "unknown clock: " .. tostring(Name))
+
+	return Result
+end
+
+-- Clock resolution
+
+Time.clock_getres = function(ClockID)
+	assert(
+		ClockID == Time.CLOCK_REALTIME
+			or ClockID == Time.CLOCK_MONOTONIC
+			or ClockID == Time.CLOCK_PROCESS_CPUTIME_ID
+			or ClockID == Time.CLOCK_THREAD_CPUTIME_ID,
+		"invalid clock ID"
+	)
+
+	return if ClockID == Time.CLOCK_REALTIME then 1 else 0.000001
+end
+
+-- Clock time
+
+Time.clock_gettime = function(ClockID)
+	if ClockID == Time.CLOCK_REALTIME then
+		return Time.time()
+	elseif ClockID == Time.CLOCK_MONOTONIC then
+		return Time.monotonic()
+	elseif ClockID == Time.CLOCK_PROCESS_CPUTIME_ID then
+		return Time.process_time()
+	elseif ClockID == Time.CLOCK_THREAD_CPUTIME_ID then
+		return Time.process_time()
+	end
+
+	error("invalid clock ID")
+end
+
+-- Sleep
+
+Time.sleep = function(Seconds)
+	assert(type(Seconds) == "number", "sleep() requires a number")
+	assert(Seconds >= 0, "sleep length must be non-negative")
+
+	task.wait(Seconds)
+end
+
+-- Date conversion
+
+Time.gmtime = function(Seconds)
+	return MakeStruct(GetDate(Seconds, true))
+end
+
+Time.localtime = function(Seconds)
+	return MakeStruct(GetDate(Seconds, false))
+end
+
+Time.mktime = function(Date)
+	assert(type(Date) == "table", "mktime() requires a struct_time")
+
+	return StructToTimestamp(Date)
+end
+
+-- Date formatting
+
+Time.asctime = function(Date)
+	local Timestamp = if Date then StructToTimestamp(Date) else os.time()
+
+	return os.date("%a %b %d %H:%M:%S %Y", Timestamp)
+end
+
+Time.ctime = function(Seconds)
+	return os.date("%a %b %d %H:%M:%S %Y", GetTimestamp(Seconds))
+end
+
+Time.strftime = function(Format, Date)
+	assert(type(Format) == "string", "strftime() requires a format string")
+
+	local Timestamp = if Date then StructToTimestamp(Date) else os.time()
+
+	local Replacements = {
+		["%f"] = "000000",
+		["%z"] = os.date("%z", Timestamp),
+		["%Z"] = os.date("%Z", Timestamp),
+		["%e"] = string.format("%2d", tonumber(os.date("%d", Timestamp))),
+		["%F"] = os.date("%Y-%m-%d", Timestamp),
+		["%T"] = os.date("%H:%M:%S", Timestamp),
+		["%R"] = os.date("%H:%M", Timestamp),
+	}
+
+	for Pattern, Replacement in pairs(Replacements) do
+		-- Escape the leading % so directives like %f are matched literally
+		-- instead of being read as Lua pattern magic (e.g. the %f frontier).
+		Format = string.gsub(Format, "%" .. Pattern, function()
+			return Replacement
+		end)
+	end
+
+	return os.date(Format, Timestamp)
+end
+
+-- Date parsing
+
+local ParsePatterns = {
+	Y = "(%d%d%d%d)",
+	y = "(%d%d)",
+	m = "(%d%d?)",
+	d = "(%d%d?)",
+	H = "(%d%d?)",
+	I = "(%d%d?)",
+	M = "(%d%d?)",
+	S = "(%d%d?)",
+	j = "(%d%d%d)",
+	w = "(%d)",
+	b = "(%a+)",
+	B = "(%a+)",
+	p = "(%a+)",
+}
+
+local MonthNames = {
+	jan = 1, feb = 2, mar = 3, apr = 4,
+	may = 5, jun = 6, jul = 7, aug = 8,
+	sep = 9, oct = 10, nov = 11, dec = 12,
+}
+
+local FullMonthNames = {
+	january = 1, february = 2, march = 3,
+	april = 4, may = 5, june = 6,
+	july = 7, august = 8, september = 9,
+	october = 10, november = 11, december = 12,
+}
+
+local function EscapePattern(Value)
+	return string.gsub(Value, "([^%w])", "%%%1")
+end
+
+Time.strptime = function(Value, Format)
+	assert(type(Value) == "string", "strptime() requires a string")
+	assert(type(Format) == "string", "strptime() requires a format string")
+
+	local Pattern = "^"
+	local Directives = {}
+	local Position = 1
+
+	while Position <= #Format do
+		local Character = string.sub(Format, Position, Position)
+
+		if Character == "%" then
+			local Directive = string.sub(Format, Position + 1, Position + 1)
+			local DirectivePattern = ParsePatterns[Directive]
+
+			if not DirectivePattern then
+				error("unsupported strptime directive: %" .. Directive)
+			end
+
+			Pattern ..= DirectivePattern
+			table.insert(Directives, Directive)
+			Position += 2
+		else
+			Pattern ..= EscapePattern(Character)
+			Position += 1
+		end
+	end
+
+	Pattern ..= "$"
+
+	local Captures = {string.match(Value, Pattern)}
+
+	assert(#Captures == #Directives, "time data does not match format")
+
+	local Date = {
+		year = 1900,
+		month = 1,
+		day = 1,
+		hour = 0,
+		min = 0,
+		sec = 0,
+	}
+
+	for Index, Directive in ipairs(Directives) do
+		local Captured = Captures[Index]
+		local Number = tonumber(Captured)
+
+		if Directive == "Y" then
+			Date.year = Number
+		elseif Directive == "y" then
+			Date.year = if Number >= 69 then 1900 + Number else 2000 + Number
+		elseif Directive == "m" then
+			Date.month = Number
+		elseif Directive == "d" then
+			Date.day = Number
+		elseif Directive == "H" then
+			Date.hour = Number
+		elseif Directive == "I" then
+			Date.hour = Number % 12
+		elseif Directive == "M" then
+			Date.min = Number
+		elseif Directive == "S" then
+			Date.sec = Number
+		elseif Directive == "j" then
+			local Timestamp = os.time({
+				year = Date.year,
+				month = 1,
+				day = 1,
+			}) + (Number - 1) * 86400
+
+			local Converted = os.date("!*t", Timestamp)
+
+			Date.month = Converted.month
+			Date.day = Converted.day
+		elseif Directive == "b" then
+			Date.month = MonthNames[string.lower(string.sub(Captured, 1, 3))]
+		elseif Directive == "B" then
+			Date.month = FullMonthNames[string.lower(Captured)]
+		elseif Directive == "p" and string.upper(Captured) == "PM" then
+			Date.hour += 12
+		end
+	end
+
+	-- Build the struct directly from the parsed fields. A round-trip through
+	-- os.time/os.date would shift the date by the local UTC offset.
+	local Leap = Date.year % 4 == 0 and (Date.year % 100 ~= 0 or Date.year % 400 == 0)
+	local DaysBeforeMonth = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 }
+	local Yday = DaysBeforeMonth[Date.month] + Date.day + (Date.month > 2 and Leap and 1 or 0)
+	local Utc = os.date("!*t", os.time({ year = Date.year, month = Date.month, day = Date.day }))
+
+	return MakeStruct({
+		year = Date.year,
+		month = Date.month,
+		day = Date.day,
+		hour = Date.hour,
+		min = Date.min,
+		sec = Date.sec,
+		wday = Utc.wday,
+		yday = Yday,
+		isdst = -1,
+	})
+end
+
+-- Timezone configuration
+
+Time.tzset = function()
+	error("tzset() is not supported by this runtime")
+end
+
+return Time

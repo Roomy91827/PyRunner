@@ -1,0 +1,43 @@
+-- AST: node construction, tree traversal and the shared error type.
+-- Every node is a plain table: { kind = string, line = number, col = number, ... }
+local AST = {}
+
+function AST.node(kind, token, fields)
+	local node = fields or {}
+	node.kind = kind
+	node.line = token.line
+	node.col = token.col
+	return node
+end
+
+-- Raises a structured translation error. Caught by the main module.
+function AST.fail(errorType, message, line, col)
+	error({
+		isTranslationError = true,
+		ErrorType = errorType,
+		Message = message,
+		Line = line or 1,
+		Column = col or 1,
+	}, 0)
+end
+
+-- Calls visit(child) for every node directly or indirectly stored in `node`'s fields.
+function AST.children(node, visit)
+	local function walk(value)
+		if type(value) ~= "table" then
+			return
+		end
+		if value.kind then
+			visit(value)
+		else
+			for _, item in value do
+				walk(item)
+			end
+		end
+	end
+	for _, value in node do
+		walk(value)
+	end
+end
+
+return AST

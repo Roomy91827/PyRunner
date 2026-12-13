@@ -1,0 +1,980 @@
+-- Runtime: the small amount of Python behaviour that cannot be expressed as plain Luau.
+-- Required by generated code (not by the translator). Roblox values pass through untouched.
+-- Lists and dicts are ordinary Luau tables, tagged with a metatable so they can be told apart.
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local PythonLibraries = script.Parent:WaitForChild("PythonLibraries")
+local Builtins = require(PythonLibraries:WaitForChild("builtins"))
+local Numbers = require(script.Parent:WaitForChild("Numbers"))
+
+local py = {}
+
+local ListMeta, DictMeta, TupleMeta = {}, {}, {}
+local SetMeta, ViewMeta = {}, {}
+
+-- Internal representation of Python None inside collections.
+local NONE = {}
+
+py.NONE = NONE
+
+function py.store(value)
+	return if value == nil then NONE else value
+end
+
+function py.load(value)
+	return if value == NONE then nil else value
+end
+
+-- A list is a tagged list, or an untagged Luau table that has an element at [1]
+-- (for example the result of :GetChildren()).
+local function isList(value)
+	if type(value) ~= "table" then
+		return false
+	end
+	local meta = getmetatable(value)
+	if meta == ListMeta then
+		return true
+	end
+	return meta == nil and rawget(value, 1) ~= nil
+end
+
+local function isTuple(value)
+	return type(value) == "table" and getmetatable(value) == TupleMeta
+end
+
+local function typeName(value)
+	if value == NONE or value == nil then
+		return "None"
+	elseif Numbers.isBoxed(value) then
+		return if Numbers.isBig(value) then "int" else "float"
+	elseif type(value) == "table" and getmetatable(value) == SetMeta then
+		return if value.frozen then "frozenset" else "set"
+	elseif isTuple(value) then
+		return "tuple"
+	elseif isList(value) then
+		return "list"
+	elseif type(value) == "table" then
+		return "dict"
+	end
+	return typeof(value)
+end
+
+local function fail(message, level)
+	error(message, (level or 2) + 1)
+end
+
+---------------------------------------------------------------- text conversion
+
+local function represent(value, seen, quoted)
+	if value == NONE then
+		return "None"
+	end
+	if value == nil then
+		return "None"
+	elseif value == true then
+		return "True"
+	elseif value == false then
+		return "False"
+	elseif type(value) == "string" then
+		if not quoted then
+			return value
+		end
+		return "'" .. string.gsub(string.gsub(value, "[\\']", "\\%0"), "\n", "\\n") .. "'"
+	elseif type(value) == "function" and Builtins.__typenames[value] then
+		return "<class '" .. Builtins.__typenames[value] .. "'>"
+	elseif type(value) == "number" then
+		return Numbers.format(value)
+	elseif type(value) ~= "table" then
+		return tostring(value)
+	end
+	local meta = getmetatable(value)
+	if quoted and meta and meta.__pyrepr then
+		return meta.__pyrepr(value) -- containers show items with __repr__
+	end
+	if meta == SetMeta then
+		local name = if value.frozen then "frozenset" else "set"
+		if #value.list == 0 then return name .. "()" end
+		if seen[value] then return name .. "(...)" end
+		seen[value] = true
+		local parts = {}
+		for _, item in ipairs(value.list) do table.insert(parts, represent(item, seen, true)) end
+		seen[value] = nil
+		local body = "{" .. table.concat(parts, ", ") .. "}"
+		return if value.frozen then "frozenset(" .. body .. ")" else body
+	elseif meta == ViewMeta then
+		local parts = {}
+		for _, item in ipairs(py.viewItems(value)) do table.insert(parts, represent(item, seen, true)) end
+		return "dict_" .. value.kind .. "([" .. table.concat(parts, ", ") .. "])"
+	end
+	local list, tuple = isList(value), isTuple(value)
+	if meta ~= nil and meta ~= ListMeta and meta ~= DictMeta and meta ~= TupleMeta then
+		return tostring(value)
+	end
+	if seen[value] then
+		return list and "[...]" or tuple and "(...)" or "{...}"
+	end
+	seen[value] = true
+	local parts = {}
+	if list or tuple then
+		for _, item in ipairs(value) do
+			table.insert(parts, represent(item, seen, true))
+		end
+	else
+		for _, key in ipairs(py.dictKeys(value)) do
+			table.insert(parts, represent(key, seen, true) .. ": " .. represent(py.dictGet(value, key), seen, true))
+		end
+	end
+	seen[value] = nil
+	if tuple then
+		-- A one-element tuple keeps its comma: (10,)
+		return "(" .. table.concat(parts, ", ") .. (#parts == 1 and "," or "") .. ")"
+	end
+	if list then
+		return "[" .. table.concat(parts, ", ") .. "]"
+	end
+	return "{" .. table.concat(parts, ", ") .. "}"
+end
+
+ListMeta.__tostring = function(value)
+	return represent(value, {}, true)
+end
+
+-- Tuples are immutable: only the methods that cannot change them are provided,
+-- and the underlying table is frozen so elements can never be reassigned.
+TupleMeta.__index = {
+	count = function(Tuple, Value)
+		local Count = 0
+		Value = py.store(Value)
+
+		for _, Item in ipairs(Tuple) do
+			if Item == Value then
+				Count += 1
+			end
+		end
+
+		return Count
+	end,
+
+	index = function(Tuple, Value)
+		local At = table.find(Tuple, py.store(Value))
+
+		if not At then
+			error("ValueError: value is not in tuple", 2)
+		end
+
+		return At - 1
+	end,
+}
+
+TupleMeta.__newindex = function()
+	error("TypeError: 'tuple' object does not support item assignment", 2)
+end
+
+TupleMeta.__tostring = ListMeta.__tostring
+
+ListMeta.__index = {
+	append = function(List, Value)
+		table.insert(List, py.store(Value))
+	end,
+
+	extend = function(List, Iterable)
+		for _, Value in py.iter(Iterable) do
+			table.insert(List, py.store(Value))
+		end
+	end,
+	
+	count = function(List, Value)
+		local Count = 0
+		Value = py.store(Value)
+
+		for _, Item in ipairs(List) do
+			if Item == Value then
+				Count += 1
+			end
+		end
+
+		return Count
+	end,
+
+	index = function(List, Value)
+		local At = table.find(List, py.store(Value))
+
+		if not At then
+			error("ValueError: value is not in list", 2)
+		end
+
+		return At - 1
+	end,
+
+	remove = function(List, Value)
+		local StoredValue = py.store(Value)
+		local Index = table.find(List, StoredValue)
+
+		if not Index then
+			error("ValueError: list.remove(x): x not in list", 2)
+		end
+
+		table.remove(List, Index)
+	end,
+
+	pop = function(List, Index)
+		if Index == nil then
+			Index = #List - 1
+		end
+
+		if type(Index) ~= "number" or Index % 1 ~= 0 then
+			error("TypeError: list indices must be integers", 2)
+		end
+
+		if Index < 0 then
+			Index += #List
+		end
+
+		if Index < 0 or Index >= #List then
+			error("IndexError: pop index out of range", 2)
+		end
+
+		return py.load(table.remove(List, Index + 1))
+	end,
+
+	clear = function(List)
+		table.clear(List)
+	end,
+
+	reverse = function(List)
+		local Left, Right = 1, #List
+
+		while Left < Right do
+			List[Left], List[Right] = List[Right], List[Left]
+			Left += 1
+			Right -= 1
+		end
+	end,
+}
+
+DictMeta.__index = {
+	get = function(Dict, Key, Default)
+		local Value = py.dictGet(Dict, Key)
+		if Value == nil then
+			return Default
+		end
+		return py.load(Value)
+	end,
+}
+DictMeta.__tostring = ListMeta.__tostring
+
+function py.newList(items)
+	local count = items.n or #items
+
+	for i = 1, count do
+		items[i] = py.store(items[i])
+	end
+
+	items.n = nil
+
+	return setmetatable(items, ListMeta)
+end
+
+-- Equal tuples are shared (interned), so they work as dictionary keys like in Python.
+local tupleCache = setmetatable({}, { __mode = "v" })
+local identities = setmetatable({}, { __mode = "k" })
+local nextIdentity = 0
+
+local function signature(item)
+	local kind = type(item)
+	if kind == "string" then
+		return "s" .. #item .. ":" .. item
+	elseif kind == "number" then
+		return "n" .. string.format("%.17g", item)
+	elseif kind == "boolean" then
+		return if item then "T" else "F"
+	end
+	local id = identities[item]
+	if not id then
+		nextIdentity += 1
+		id = nextIdentity
+		identities[item] = id
+	end
+	return "i" .. id
+end
+
+function py.newTuple(items)
+	local count = items.n or #items
+
+	for i = 1, count do
+		items[i] = py.store(items[i])
+	end
+
+	items.n = nil
+
+	local parts = table.create(#items)
+	for i, item in ipairs(items) do
+		parts[i] = signature(item)
+	end
+	local key = table.concat(parts, ",")
+	local existing = tupleCache[key]
+	if existing then
+		return existing
+	end
+
+	-- Freezing makes the tuple read-only; TupleMeta.__newindex reports Python's error.
+	local tuple = table.freeze(setmetatable(items, TupleMeta))
+	tupleCache[key] = tuple
+	return tuple
+end
+
+---------------------------------------------------------------- hashable keys
+
+-- Values that are equal in Python must give the same key: 1, 1.0 and True are one key.
+local frozenCache = setmetatable({}, { __mode = "v" })
+
+function py.canon(key)
+	if key == nil then return NONE end
+	if type(key) == "boolean" then return if key then 1 else 0 end
+	if type(key) ~= "table" or key == NONE then return key end
+	if Numbers.isBoxed(key) then
+		if Numbers.isBig(key) then return key end
+		return Numbers.integer(key.v)
+	end
+	local meta = getmetatable(key)
+	if meta == TupleMeta then
+		local parts, changed = {}, false
+		for i, item in ipairs(key) do
+			parts[i] = py.canon(item)
+			if parts[i] ~= item then changed = true end
+		end
+		return if changed then py.newTuple(parts) else key
+	end
+	if meta == SetMeta and key.frozen then
+		local parts = {}
+		for item in pairs(key.has) do table.insert(parts, signature(item)) end
+		table.sort(parts)
+		local text = table.concat(parts, ",")
+		frozenCache[text] = frozenCache[text] or key
+		return frozenCache[text]
+	end
+	if meta == ListMeta or meta == DictMeta or meta == SetMeta then
+		error("TypeError: unhashable type: '" .. typeName(key) .. "'", 0)
+	end
+	return key
+end
+
+---------------------------------------------------------------- dictionaries (insertion ordered)
+
+-- A dict stays a plain table (canonical key -> value) so Roblox can read it. The order and the
+-- keys as the program wrote them are kept on the side.
+local orders = setmetatable({}, { __mode = "k" })
+
+local function record(dict)
+	local order = orders[dict]
+	if not order then
+		order = { list = {}, has = {}, original = {} }
+		orders[dict] = order
+	end
+	return order
+end
+
+local function forget(order, canonical)
+	if order.has[canonical] then
+		table.remove(order.list, table.find(order.list, canonical))
+		order.has[canonical] = nil
+		order.original[canonical] = nil
+	end
+end
+
+function py.dictGet(dict, key)
+	return rawget(dict, py.canon(key))
+end
+
+function py.dictSet(dict, key, value)
+	local canonical = py.canon(key)
+	local order = record(dict)
+	if rawget(dict, canonical) == nil then forget(order, canonical) end
+	if not order.has[canonical] then
+		table.insert(order.list, canonical)
+		order.has[canonical] = true
+		order.original[canonical] = py.store(key)
+	end
+	rawset(dict, canonical, py.store(value))
+end
+
+-- Number of keys, without walking the dictionary.
+function py.dictSize(dict)
+	return #record(dict).list
+end
+
+-- Returns the removed value in stored form, or nil when the key was not there.
+function py.dictRemove(dict, key)
+	local canonical = py.canon(key)
+	local value = rawget(dict, canonical)
+	if value ~= nil then
+		rawset(dict, canonical, nil)
+		forget(record(dict), canonical)
+	end
+	return value
+end
+
+-- The keys in insertion order. Also picks up changes made directly to the table by a library.
+function py.dictKeys(dict)
+	local order = record(dict)
+	for i = #order.list, 1, -1 do
+		if rawget(dict, order.list[i]) == nil then forget(order, order.list[i]) end
+	end
+	for key in pairs(dict) do
+		if not order.has[key] then
+			table.insert(order.list, key)
+			order.has[key] = true
+			order.original[key] = key
+		end
+	end
+	local keys = table.create(#order.list)
+	for i, canonical in ipairs(order.list) do keys[i] = order.original[canonical] end
+	return keys
+end
+
+function py.newDict(entries)
+	local dict = setmetatable(entries, DictMeta)
+	py.dictKeys(dict)
+	return dict
+end
+
+---------------------------------------------------------------- sets and dict views
+
+function py.newSet(frozen)
+	return setmetatable({ has = {}, list = {}, frozen = frozen == true }, SetMeta)
+end
+
+function py.setHas(set, value)
+	return set.has[py.canon(value)] == true
+end
+
+function py.setAdd(set, value)
+	local canonical = py.canon(value)
+	if not set.has[canonical] then
+		set.has[canonical] = true
+		table.insert(set.list, py.store(value))
+	end
+end
+
+function py.setRemove(set, value)
+	local canonical = py.canon(value)
+	if not set.has[canonical] then return false end
+	set.has[canonical] = nil
+	for i, item in ipairs(set.list) do
+		if py.canon(item) == canonical then
+			table.remove(set.list, i)
+			break
+		end
+	end
+	return true
+end
+
+function py.newView(dict, kind)
+	return setmetatable({ dict = dict, kind = kind }, ViewMeta)
+end
+
+-- A view reads the dictionary every time, so it stays up to date.
+function py.viewItems(view)
+	local keys = py.dictKeys(view.dict)
+	if view.kind == "keys" then return keys end
+	local result = table.create(#keys)
+	for i, key in ipairs(keys) do
+		local value = py.dictGet(view.dict, key)
+		result[i] = if view.kind == "values" then value else py.newTuple({ key, value })
+	end
+	return result
+end
+
+SetMeta.__tostring = ListMeta.__tostring
+SetMeta.__pytruthy = function(set) return #set.list > 0 end
+ViewMeta.__tostring = ListMeta.__tostring
+ViewMeta.__pytruthy = function(view) return next(view.dict) ~= nil end
+
+---------------------------------------------------------------- truth and operators
+
+function py.truthy(value)
+	if not value then
+		return false
+	end
+	if type(value) == "table" then
+		local meta = getmetatable(value)
+		if meta and meta.__pytruthy then
+			return meta.__pytruthy(value) -- instances: __bool__, then __len__
+		end
+	end
+	if value == 0 or value == "" then
+		return false
+	end
+	if type(value) == "table" then
+		local meta = getmetatable(value)
+		if meta == nil or meta == ListMeta or meta == DictMeta or meta == TupleMeta then
+			return next(value) ~= nil
+		end
+	end
+	return true
+end
+
+function py.or_(left, right)
+	if py.truthy(left) then
+		return left
+	end
+	return right()
+end
+
+function py.and_(left, right)
+	if py.truthy(left) then
+		return right()
+	end
+	return left
+end
+
+local function concatLists(a, b)
+	local result = table.create(#a + #b)
+	table.move(a, 1, #a, 1, result)
+	table.move(b, 1, #b, #a + 1, result)
+	return py.newList(result)
+end
+
+local function concatTuples(a, b)
+	local result = table.create(#a + #b)
+	table.move(a, 1, #a, 1, result)
+	table.move(b, 1, #b, #a + 1, result)
+	return py.newTuple(result)
+end
+
+-- `+` : numbers and Roblox types add, strings join, lists concatenate.
+function py.add(a, b)
+	local ta, tb = type(a), type(b)
+	if ta == "number" and tb == "number" then
+		return a + b
+	elseif ta == "string" and tb == "string" then
+		return a .. b
+	elseif ta == "string" or tb == "string" then
+		fail("TypeError: cannot add " .. typeName(a) .. " and " .. typeName(b) .. " (use str() or an f-string)")
+	elseif isTuple(a) or isTuple(b) then
+		-- tuple + tuple concatenates; mixing tuples with anything else is an error.
+		if not (isTuple(a) and isTuple(b)) then
+			local what = isTuple(a) and "tuple" or "list"
+			fail("TypeError: can only concatenate " .. what .. " (not \"" .. typeName(isTuple(a) and b or a) .. "\") to " .. what)
+		end
+		return concatTuples(a, b)
+	elseif (getmetatable(a) == ListMeta or isList(a)) and (getmetatable(b) == ListMeta or isList(b)) then
+		return concatLists(a, b)
+	end
+	return a + b
+end
+
+-- `+=` : extends a list in place, otherwise the same as `+`.
+function py.iadd(a, b)
+	if (getmetatable(a) == ListMeta or isList(a)) and type(b) == "table" then
+		table.move(b, 1, #b, #a + 1, a)
+		return a
+	end
+	return py.add(a, b)
+end
+
+-- `*` : also repeats strings and lists.
+function py.mul(a, b)
+	if type(a) == "number" and (type(b) == "string" or type(b) == "table") then
+		a, b = b, a
+	end
+	if type(b) == "number" then
+		if type(a) == "string" then
+			return string.rep(a, math.max(b, 0))
+		elseif getmetatable(a) == ListMeta or isList(a) then
+			local result = {}
+			for _ = 1, b do
+				table.move(a, 1, #a, #result + 1, result)
+			end
+			return py.newList(result)
+		elseif isTuple(a) then
+			local result = {}
+			for _ = 1, b do
+				table.move(a, 1, #a, #result + 1, result)
+			end
+			return py.newTuple(result)
+		end
+	end
+	return a * b
+end
+
+function py.contains(item, container)
+	if type(container) == "string" then
+		if type(item) ~= "string" then
+			fail("TypeError: 'in <string>' requires a string on the left")
+		end
+		return string.find(container, item, 1, true) ~= nil
+	elseif type(container) ~= "table" then
+		fail("TypeError: argument of type " .. typeName(container) .. " is not iterable")
+	end
+	if getmetatable(container) == ListMeta or isList(container) or isTuple(container) then
+		return table.find(container, py.store(item)) ~= nil
+	end
+	-- dict: membership tests the keys, not the values
+	return py.dictGet(container, item) ~= nil
+end
+
+---------------------------------------------------------------- indexing (Python is 0-based)
+
+local function characters(text)
+	local result = {}
+	if utf8.len(text) then
+		for _, code in utf8.codes(text) do
+			table.insert(result, utf8.char(code))
+		end
+	else
+		result = string.split(text, "")
+	end
+	return result
+end
+
+-- 0-based (possibly negative) index -> 1-based Luau index.
+local function position(index, length, what)
+	if type(index) ~= "number" or index % 1 ~= 0 then
+		fail("TypeError: " .. what .. " indices must be integers, not " .. typeName(index), 3)
+	end
+	local i = index < 0 and index + length or index
+	if i < 0 or i >= length then
+		fail("IndexError: " .. what .. " index out of range", 3)
+	end
+	return i + 1
+end
+
+function py.get(object, key)
+	if type(object) == "string" and type(key) == "number" then
+		local chars = characters(object)
+		return chars[position(key, #chars, "string")]
+	end
+
+	if type(key) == "number" and (getmetatable(object) == ListMeta or isList(object) or isTuple(object)) then
+		local what = isTuple(object) and "tuple" or "list"
+		return py.load(object[position(key, #object, what)])
+	end
+
+	if getmetatable(object) == DictMeta then
+		return py.load(py.dictGet(object, key))
+	end
+
+	return object[key]
+end
+
+function py.set(object, key, value)
+	if isTuple(object) then
+		fail("TypeError: 'tuple' object does not support item assignment", 2)
+	end
+	if type(key) == "number" and (getmetatable(object) == ListMeta or isList(object)) then
+		object[position(key, #object, "list")] = py.store(value)
+	elseif getmetatable(object) == DictMeta then
+		py.dictSet(object, key, value)
+	else
+		object[key] = value
+	end
+end
+
+function py.delete(object, key)
+	if isTuple(object) then
+		fail("TypeError: 'tuple' object doesn't support item deletion", 2)
+	end
+	if type(key) == "number" and (getmetatable(object) == ListMeta or isList(object)) then
+		table.remove(object, position(key, #object, "list"))
+	elseif getmetatable(object) == DictMeta then
+		py.dictRemove(object, key)
+	else
+		object[key] = nil
+	end
+end
+
+function py.slice(object, start, stop, step)
+	local isText = type(object) == "string"
+	local items = isText and characters(object) or object
+	local n = #items
+	step = step or 1
+	for _, bound in { start or 0, stop or 0, step } do
+		if type(bound) ~= "number" or bound % 1 ~= 0 then
+			fail("TypeError: slice indices must be integers or None")
+		end
+	end
+	if step == 0 then
+		fail("ValueError: slice step cannot be zero")
+	end
+	local low, high = 0, n
+	if step < 0 then
+		low, high = -1, n - 1
+	end
+	local function clamp(value, default)
+		if value == nil then
+			return default
+		end
+		if value < 0 then
+			return math.max(value + n, low)
+		end
+		return math.min(value, high)
+	end
+	local first = clamp(start, step > 0 and low or high)
+	local last = clamp(stop, step > 0 and high or low)
+	local result = {}
+	for i = first, last + (step > 0 and -1 or 1), step do
+		table.insert(result, items[i + 1])
+	end
+	if isText then
+		return table.concat(result)
+	end
+	if isTuple(object) then
+		return py.newTuple(result)
+	end
+	return py.newList(result)
+end
+
+---------------------------------------------------------------- iteration and unpacking
+
+function py.iter(value)
+	local index = 0
+	if type(value) == "string" then
+		value = py.newList(characters(value))
+	end
+	if type(value) == "function" then
+		return function()
+			local item = value()
+			if item == nil then
+				return nil
+			end
+			index += 1
+			return index, item
+		end
+	end
+	if type(value) ~= "table" then
+		fail("TypeError: " .. typeName(value) .. " is not iterable (for Instances use :GetChildren())")
+	end
+	local meta = getmetatable(value)
+	if meta and meta.__pyclass then
+		fail("TypeError: class instances are not iterable")
+	end
+	local items = value
+	if meta == SetMeta then
+		items = table.clone(value.list)
+	elseif meta == ViewMeta then
+		items = py.viewItems(value)
+	elseif not (meta == ListMeta or meta == TupleMeta or isList(value) or isTuple(value)) then
+		items = py.dictKeys(value) -- dict: iterate a snapshot of the keys, in insertion order
+	end
+	return function()
+		index += 1
+		local item = items[index]
+		if item == nil then
+			return nil
+		end
+		-- Convert the internal None sentinel back to nil so loops see Python values.
+		return index, py.load(item)
+	end
+end
+
+function py.enum(value, start)
+	local source = py.iter(value)
+	local count = (start or 0) - 1
+	return function()
+		local index, item = source()
+		if index == nil then
+			return nil
+		end
+		count += 1
+		return count, item
+	end
+end
+
+-- `a, b = value`: expands one of our lists; multiple return values pass straight through.
+function py.unpack(...)
+	local first = ...
+	if select("#", ...) == 1 and type(first) == "table" and (getmetatable(first) == ListMeta or isList(first) or isTuple(first)) then
+		return table.unpack(first)
+	end
+	return ...
+end
+
+py.pack = table.pack
+
+function py.unpackPacked(packed)
+	return table.unpack(packed, 1, packed.n)
+end
+
+---------------------------------------------------------------- errors
+
+function py.raise(value)
+	error(value, 0)
+end
+
+function py.assert(condition, message)
+	if not condition then
+		error("AssertionError" .. (message ~= nil and ": " .. Builtins.str(message) or ""), 2)
+	end
+end
+
+---------------------------------------------------------------- built-ins
+
+-- len(): character count for strings, element count for lists, key count for dicts.
+function py.len(value)
+	if type(value) == "string" then
+		local n = utf8.len(value)
+		if n == nil then
+			fail("ValueError: len() of string with invalid UTF-8 encoding")
+		end
+		return n
+	end
+	if type(value) ~= "table" then
+		fail("TypeError: object of type '" .. typeName(value) .. "' has no len()")
+	end
+	local meta = getmetatable(value)
+	if meta ~= nil and meta ~= ListMeta and meta ~= DictMeta then
+		-- Some other kind of table (e.g. a Roblox-adjacent container): best effort.
+		return #value
+	end
+	if meta == ListMeta or meta == TupleMeta or isList(value) or isTuple(value) then
+		return #value
+	end
+	local count = 0
+	for _ in pairs(value) do
+		count += 1
+	end
+	return count
+end
+
+function py.format(value, spec)
+	local align, sign, zero, width, comma, rest = string.match(spec, "^([<>^]?)(%+?)(0?)(%d*)(,?)(.*)$")
+	local precision, kind = string.match(rest, "^(%.?%d*)([a-zA-Z%%]?)$")
+	local original = value
+	if Numbers.isBoxed(value) then
+		if kind == "d" and not Numbers.isBig(value) then
+			fail("ValueError: format code 'd' needs an integer")
+		end
+		value = Numbers.toNumber(value)
+	end
+	local number = type(value) == "number"
+	precision = precision ~= "" and tonumber(string.sub(precision, 2)) or nil
+
+	local text
+	if kind == "f" then
+		text = string.format("%." .. (precision or 6) .. "f", value)
+	elseif kind == "%" then
+		text = string.format("%." .. (precision or 6) .. "f", value * 100) .. "%"
+	elseif kind == "d" then
+		if not number or value % 1 ~= 0 then
+			fail("ValueError: format code 'd' needs an integer")
+		end
+		text = if Numbers.isBig(original) then tostring(original) else string.format("%d", value)
+	elseif kind == "x" or kind == "X" then
+		text = string.format("%" .. kind, value)
+	else
+		text = Builtins.str(original)
+		if precision and not number then
+			text = string.sub(text, 1, precision)
+		end
+	end
+
+	if comma ~= "" then
+		local head, digits, tail = string.match(text, "^(%-?)(%d+)(.*)$")
+		if digits then
+			digits = string.reverse((string.gsub(string.reverse(digits), "(%d%d%d)", "%1,")))
+			text = head .. (string.gsub(digits, "^,", "")) .. tail
+		end
+	end
+	if sign == "+" and number and value >= 0 then
+		text = "+" .. text
+	end
+
+	local padding = (tonumber(width) or 0) - (utf8.len(text) or #text)
+	if padding > 0 then
+		if zero == "0" and align == "" and number then
+			local head, body = string.match(text, "^([%+%-]?)(.*)$")
+			text = head .. string.rep("0", padding) .. body
+		else
+			align = align ~= "" and align or (number and ">" or "<")
+			if align == ">" then
+				text = string.rep(" ", padding) .. text
+			elseif align == "<" then
+				text ..= string.rep(" ", padding)
+			else
+				local left = padding // 2
+				text = string.rep(" ", left) .. text .. string.rep(" ", padding - left)
+			end
+		end
+	end
+	return text
+end
+
+---------------------------------------------------------------- classes
+
+local Object = { __name = "object", __init__ = function() end }
+
+-- Instances look attributes up on their class; functions come back bound to the instance,
+-- so `obj.method()` and `signal:Connect(obj.method)` both work, as in Python.
+function py.class(name, base)
+	base = base or Object
+	local class = { __name = name, __base = base, __parent = base }
+	local instanceMeta = { __pyclass = class }
+
+	instanceMeta.__index = function(self, key)
+		local value = class[key]
+		if type(value) == "function" then
+			return function(...)
+				return value(self, ...)
+			end
+		end
+		return value
+	end
+	instanceMeta.__tostring = function(self)
+		local method = class.__str__ or class.__repr__
+		if method then
+			return method(self)
+		end
+		return "<" .. name .. " object>"
+	end
+
+	return setmetatable(class, {
+		__index = base,
+		__tostring = function()
+			return "<class " .. name .. ">"
+		end,
+		__call = function(_, ...)
+			local object = setmetatable({}, instanceMeta)
+			class.__init__(object, ...)
+			return object
+		end,
+	})
+end
+
+-- Function attributes: function -> { name = value }. Libraries attach
+-- metadata to callables here (e.g. functools cache statistics); the
+-- Interpreter resolves attribute access on functions through it.
+-- The outer module is frozen, but this nested registry stays mutable.
+-- Weak keys so wrapped functions are collected with their wrappers.
+py.fnAttributes = setmetatable({}, { __mode = "k" })
+
+Builtins.Initialize({
+	isList = isList,
+	isTuple = isTuple,
+	typeName = typeName,
+	fail = fail,
+	represent = represent,
+
+	ListMeta = ListMeta,
+	DictMeta = DictMeta,
+	TupleMeta = TupleMeta,
+	SetMeta = SetMeta,
+	ViewMeta = ViewMeta,
+	newSet = py.newSet,
+	setAdd = py.setAdd,
+	store = py.store,
+
+	truthy = py.truthy,
+	iter = py.iter,
+	enum = py.enum,
+	len = py.len,
+
+	newList = py.newList,
+	newDict = py.newDict,
+	newTuple = py.newTuple,
+})
+
+py.isTuple = isTuple
+py.SetMeta, py.ViewMeta = SetMeta, ViewMeta
+
+return table.freeze(py)

@@ -1,0 +1,573 @@
+-- Tests: require(...)(Interpreter) returns passed, total, failure lines.
+local CTX = [=[
+class Ctx:
+    def __init__(self, name):
+        self.name = name
+    def __enter__(self):
+        print('enter', self.name)
+        return self
+    def __exit__(self, exc_type, exc, tb):
+        print('exit', self.name, exc_type is None)
+        return False
+]=]
+
+local CASES = {
+	{ 'print("Hello World")', "Hello World" },
+	{ "x = 10\ny = 20\nprint(x + y)", "30" },
+	{ 'x = 10\nif x > 5:\n    print("Greater than five")\nelse:\n    print("Five or less")', "Greater than five" },
+	{ "for i in range(5):\n    print(i)", "0|1|2|3|4" },
+	{ "def add(a, b):\n    return a + b\nprint(add(5, 10))", "15" },
+	{ "numbers = [1,2,3,4,5]\nprint(numbers[0], numbers[-1], numbers[1:3])", "1 5 [2, 3]" },
+	{ "print(2 + 3 * 4, -2 ** 2, 7 // 2, -7 % 3, 1 < 2 < 3)", "14 -4 3 2 True" },
+	{ "d = {'get': 1}\nd['b'] = 2\nd['b'] += 3\nprint(d['get'], d.get('b'), len(d), 'b' in d)", "1 5 2 True" },
+	{ "def outer():\n    n = 0\n    def inc():\n        nonlocal n\n        n += 1\n    inc()\n    inc()\n    return n\nprint(outer())", "2" },
+	{ "i = 0\nwhile True:\n    i += 1\n    if i == 2:\n        continue\n    if i > 4:\n        break\n    print(i)", "1|3|4" },
+	{ "a, b = 1, 2\na, b = b, a\nprint(f'{a}-{b} {3.14159:.2f}')", "2-1 3.14" },
+	{ "s = ' a,b '\nprint(s.strip().split(','), '-'.join(['x','y']), s.upper())", "['a', 'b'] x-y  A,B " },
+	{ "l = [3,1,2]\nl.sort()\nprint(l, sorted(l, reverse=True), sum(l), max(l), min(4, 9))", "[1, 2, 3] [3, 2, 1] 6 3 4" },
+	{ "import math as m\nfrom math import floor, sqrt as root\nimport random\nprint(floor(2.7), root(16), m.floor(1.5), random.randint(3, 3))", "2 4.0 1 3" },
+	{ "class A:\n    def __init__(self, n):\n        self.n = n\n    def get(self):\n        return self.n\nclass B(A):\n    pass\nprint(B(7).get(), isinstance(B(1), A))", "7 True" },
+	{ "try:\n    print(1/0)\nexcept Exception as e:\n    print(e)\nfinally:\n    print('done')", "division by zero|done" },
+	{ "print(1, 2, sep='', end='!')\nprint('x')", "12!x" },
+	{ "print([1] == [1], None, list(map(lambda v: v * 2, [1,2])))", "True None [2, 4]" },
+	-- expected failures: second field is a fragment of the error
+	{ "if True\n    pass", error = "line 1" },
+	{ "x = 1 + 'a'", error = "TypeError" },
+	{ "print(nope)", error = "NameError" },
+	{ "x = [1]\nprint(x[5])", error = "Line 2" },
+	{ "print({}['k'])", error = "KeyError" },
+	{ "while True:\n    pass", error = "budget" },
+	{ "try:\n    while True:\n        pass\nexcept:\n    pass", error = "budget" },
+	{ "def f():\n    return f()\nf()", error = "RecursionError" },
+	{ "x = 'a' * 100000000", error = "MemoryError" },
+	{ 'print(game.GetService("Players").Name)', "Players" },
+	{ "print(game.Parent)", "None" },
+	{ "x = game.Parent\nprint(x is None)", "True" },
+	{ "print(game.Name)", game.Name },
+	{ "import os", error = "os" },
+	{ "x = [i for i in range(3)]", error = "not supported" },
+	{
+		"x = [None, 1, None]\nprint(x)",
+		"[None, 1, None]"
+	},
+
+	{
+		"x = [None]\nprint(x[0] is None, len(x))",
+		"True 1"
+	},
+
+	{
+		"x = [1]\nx.append(None)\nprint(x)",
+		"[1, None]"
+	},
+
+	{
+		"x = [1, 2, 3]\nx[1] = None\nprint(x)",
+		"[1, None, 3]"
+	},
+
+	{
+		"x = (None, 5, None)\nprint(x[0] is None, x[1], x[2] is None)",
+		"True 5 True"
+	},
+
+	{
+		"x = [None, 1, None]\nfor item in x:\n    print(item)",
+		"None|1|None"
+	},
+
+	{
+		"import string\nprint(string.capwords('  hello   world '))",
+		"Hello World"
+	},
+
+	{
+		"import string\nprint(string.ascii_uppercase, string.digits)",
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789"
+	},
+
+	{
+		"import string\nprint(string.zfill('-42', 5), string.center('ab', 6), string.rjust('5', 3, '0'))",
+		"-0042   ab   005"
+	},
+
+	{
+		"import string\nprint(string.rfind('abcabc', 'bc'), string.title('hello world'), string.swapcase('AbC'))",
+		"4 Hello World aBc"
+	},
+
+	{
+		"import string\nprint(string.expandtabs('a\tb', 4), string.removeprefix('test.py', 'test.'), string.removesuffix('file.txt', '.txt'))",
+		"a   b py file"
+	},
+
+	{
+		"from string import digits, atof\nprint(digits, atof('3.5'))",
+		"0123456789 3.5"
+	},
+
+	{
+		"import string\nprint(string.atoi('  42 '), string.atoi('ff', 16), string.atof('-1.5e3'))",
+		"42 255 -1500"
+	},
+
+	{
+		"import string\nprint(string.isalnum('abc123'), string.isspace(' \t'), string.isupper('ABC1'), string.islower('abc1'))",
+		"True True True True"
+	},
+	-- Python only: Luau syntax must be rejected
+	{ 'game:GetService("Players")', error = "SyntaxError" },
+	{ "x = 1\nx:Foo()", error = "SyntaxError" },
+	{ "print(#x)", error = "SyntaxError" },
+	{ "local x = 10", error = "SyntaxError" },
+	{ 'x = 1\nx .. "a"', error = "SyntaxError" },
+	{ "for i = 1, 10 do\n    print(i)\nend", error = "SyntaxError" },
+	{ "x = 1\nx += 1\nprint(x)", "2" },
+	{ '# comment\nprint("hi")  # trailing', "hi" },
+	{ 'p = game.GetService("Players")\nprint(p.Name, len(p.GetPlayers()) >= 0)', "Players True" },
+
+	-- sorting follows Python semantics
+	{ "v = [10, 20, None, 40, None, 60, 70]\nprint(v)\nv.remove(None)\nprint(v)\nv.remove(None)\nprint(v)\nv.sort()\nprint(v)", "[10, 20, None, 40, None, 60, 70]|[10, 20, 40, None, 60, 70]|[10, 20, 40, 60, 70]|[10, 20, 40, 60, 70]" },
+	{ "v = [5, 2, 9, 1, 3]\nv.sort()\nprint(v)", "[1, 2, 3, 5, 9]" },
+	{ "v = ['banana', 'apple', 'cherry']\nv.sort()\nprint(v)", "['apple', 'banana', 'cherry']" },
+	{ "v = [10, None, 20]\nv.sort()", error = "TypeError: '<' not supported between instances of" },
+	{ "v = [1, 5, 2, 9, 3]\nv.sort(reverse=True)\nprint(v)", "[9, 5, 3, 2, 1]" },
+	{ "v = [None, 10, None, 20]\nv.remove(None)\nprint(v)\nv.remove(None)\nprint(v)", "[10, None, 20]|[10, 20]" },
+	{ "try:\n    sorted([1, None])\nexcept Exception as e:\n    print(e)", "'<' not supported between instances of 'NoneType' and 'int'" },
+
+	-- None inside dicts and class attributes
+	{ "d = {'get': 1, 'items': 2}\nprint(d.get('get'), d['items'], len(d.keys()))", "1 2 2" },
+	{ "d = {'a': None}\nprint(d, len(d), 'a' in d, d['a'] is None, d.get('a', 5))", "{'a': None} 1 True True None" },
+	{ "d = {'a': None}\nprint(d.pop('a'), d.pop('a', None))\nd.pop('a')", error = "KeyError" },
+	{ "class A:\n    x = None\n    def __init__(self):\n        self.y = None\nobj = A()\nprint(obj.x, obj.y, obj.y is None)\nobj.y = 5\nobj.y = None\nprint(obj.y)", "None None True|None" },
+	{ "print('abc'.translate({97: None}))", "bc" },
+
+	-- exceptions are real objects
+	{ [=[
+try:
+    int('x')
+except TypeError:
+    print('T')
+except ValueError as e:
+    print('V', e)]=], "V invalid literal for int(): 'x'" },
+	{ [=[
+class MyError(Exception):
+    pass
+try:
+    raise MyError('bad', 3)
+except MyError as e:
+    print(e.args, str(e), isinstance(e, Exception))]=], "('bad', 3) ('bad', 3) True" },
+	{ [=[
+class AppError(Exception):
+    def __init__(self, message, code=0):
+        super().__init__(message)
+        self.code = code
+try:
+    raise AppError('oops', code=7)
+except AppError as e:
+    print(e, e.code, e.args)]=], "oops 7 ('oops',)" },
+	{ [=[
+def f(x):
+    try:
+        v = 10 // x
+    except ZeroDivisionError:
+        print('zero')
+    else:
+        print('ok', v)
+    finally:
+        print('fin')
+f(0)
+f(5)]=], "zero|fin|ok 2|fin" },
+	{ [=[
+try:
+    try:
+        raise ValueError('inner')
+    except ValueError:
+        print('caught')
+        raise
+except Exception as e:
+    print('outer', e)]=], "caught|outer inner" },
+	{ [=[
+try:
+    try:
+        1/0
+    except ZeroDivisionError as z:
+        raise RuntimeError('wrapped') from z
+except RuntimeError as e:
+    print(e, isinstance(e.__cause__, ZeroDivisionError))]=], "wrapped True" },
+	{ [=[
+try:
+    [1][5]
+except (KeyError, IndexError) as e:
+    print('lookup', e)]=], "lookup list index out of range" },
+	{ [=[
+try:
+    try:
+        raise KeyError('k')
+    except ValueError:
+        print('no')
+    finally:
+        print('cleanup')
+except KeyError as e:
+    print('got', e)]=], "cleanup|got 'k'" },
+	{ "class Boom(Exception):\n    pass\nraise Boom('x')", error = "Boom: x" },
+	{ "e = ValueError('a', 'b')\nprint(e.args, repr(e), str(e))", "('a', 'b') ValueError('a', 'b') ('a', 'b')" },
+	{ "try:\n    raise ValueError('x')\nexcept ValueError as e:\n    pass\nprint(e)", error = "NameError" },
+	{ "def g():\n    try:\n        return 'try'\n    finally:\n        print('f')\nprint(g())", "f|try" },
+	{ [=[
+for i in range(3):
+    try:
+        if i == 1:
+            raise ValueError('skip')
+        print(i)
+    except ValueError:
+        continue]=], "0|2" },
+	{ "try:\n    assert 1 == 2, 'math'\nexcept AssertionError as e:\n    print(e)", "math" },
+	{ "raise 5", error = "TypeError" },
+	{ "print(isinstance(ZeroDivisionError(), ArithmeticError), isinstance(ValueError(), TypeError))", "True False" },
+	{ "try:\n    raise ValueError()\nexcept 5:\n    pass", error = "TypeError" },
+	{ "d = {}\ntry:\n    d['a']\nexcept KeyError as e:\n    print(e, e.args)", "'a' ('a',)" },
+	{ "try:\n    1/0\nexcept Exception as e:\n    print(e.__class__.__name__)", "ZeroDivisionError" },
+	{ "try:\n    raise ValueError('a')\nexcept (TypeError, ValueError):\n    print('either')\nelse:\n    print('else')", "either" },
+	{ "try:\n    pass\nexcept Exception:\n    print('no')\nelse:\n    print('else')", "else" },
+
+	-- type()
+	{ "print(type(5) == int, type(5.5) == float, type('a') == str, type([1]) == list, type((1,)) == tuple, type({}) == dict, type(True) == bool, type(None).__name__)", "True True True True True True True NoneType" },
+	{ "print(type(5), type('a').__name__, type([]).__name__)", "<class 'int'> str list" },
+	{ "class A:\n    pass\nprint(type(A()) == A, type(A()).__name__, type(A))", "True A <class 'type'>" },
+	{ "try:\n    1/0\nexcept Exception as e:\n    print(type(e).__name__, type(e) == ZeroDivisionError)", "ZeroDivisionError True" },
+	{ "def f():\n    pass\nprint(type(f).__name__, f.__name__)", "function f" },
+	{ "print(type(5) is type(7), type(1) is type('a'))", "True False" },
+
+	-- iter() / next()
+	{ "it = iter([1, 2, 3])\nprint(next(it), next(it), next(it))\nprint(next(it, 'done'))", "1 2 3|done" },
+	{ "it = iter([1])\nnext(it)\ntry:\n    next(it)\nexcept StopIteration:\n    print('stop')", "stop" },
+	{ "it = iter([10, 20, 30])\nnext(it)\nprint(list(it))", "[20, 30]" },
+	{ "for x in iter('ab'):\n    print(x)", "a|b" },
+	{ "a, b = next(zip([1, 2], [3, 4]))\nprint(a, b)", "1 3" },
+	{ "print(next(iter([None])), next(iter([]), 'empty'))", "None empty" },
+	{ "next([1, 2])", error = "TypeError" },
+	{ "next(iter([]))", error = "StopIteration" },
+	{ "print(list(map(str, [1, 2])), list(reversed([1, 2, 3])), sum(filter(lambda v: v > 1, [1, 2, 3])))", "['1', '2'] [3, 2, 1] 5" },
+	{ [=[
+class Countdown:
+    def __init__(self, n):
+        self.n = n
+    def __iter__(self):
+        return self
+    def __next__(self):
+        if self.n <= 0:
+            raise StopIteration
+        self.n -= 1
+        return self.n + 1
+c = Countdown(3)
+print(next(c))
+for x in c:
+    print(x)
+print(list(Countdown(2)))]=], "3|2|1|[2, 1]" },
+
+	-- with
+	{ CTX .. "with Ctx('a') as c:\n    print('in', c.name)", "enter a|in a|exit a True" },
+	{ CTX .. "try:\n    with Ctx('b'):\n        raise KeyError('x')\nexcept KeyError:\n    print('caught')", "enter b|exit b False|caught" },
+	{ CTX .. "with Ctx('1') as a, Ctx('2') as b:\n    print('body')", "enter 1|enter 2|body|exit 2 True|exit 1 True" },
+	{ CTX .. "def f():\n    with Ctx('r'):\n        return 'val'\nprint(f())", "enter r|exit r True|val" },
+	{ CTX .. "for i in range(3):\n    with Ctx(i):\n        if i == 1:\n            break\nprint('end')", "enter 0|exit 0 True|enter 1|exit 1 True|end" },
+	{ [=[
+class Quiet:
+    def __enter__(self):
+        return self
+    def __exit__(self, t, v, tb):
+        print('suppress', v)
+        return True
+with Quiet():
+    raise ValueError('hidden')
+print('after')]=], "suppress hidden|after" },
+	{ "with 5:\n    pass", error = "context manager" },
+
+	-- bitwise operators
+	{ "print(6 & 3, 6 | 3, 6 ^ 3, 1 << 4, -16 >> 2, ~5, ~True)", "2 7 5 16 -4 -6 -2" },
+	{ "print(-6 & 3, -6 | 3, -6 ^ 3, ~4294967296, 1 << 40)", "2 -5 -7 -4294967297 1099511627776" },
+	{ "print(1 | 2 ^ 3 & 4 << 1, 1 + 1 << 2, 5 & 3 == 1, True & False, True | False)", "3 8 True False True" },
+	{ "x = 12\nx &= 10\nx |= 1\nx ^= 3\nx <<= 2\nx >>= 1\nprint(x)", "20" },
+	{ "print(1 << -1)", error = "negative shift count" },
+	{ "print(1.5 & 1)", error = "unsupported operand" },
+	{ "print(1 << 100)", "1267650600228229401496703205376" },
+	{ [=[
+class N:
+    def __and__(self, o):
+        return 'and'
+    def __rand__(self, o):
+        return 'rand'
+    def __or__(self, o):
+        return 'or'
+    def __ror__(self, o):
+        return 'ror'
+    def __xor__(self, o):
+        return 'xor'
+    def __rxor__(self, o):
+        return 'rxor'
+    def __lshift__(self, o):
+        return 'ls'
+    def __rlshift__(self, o):
+        return 'rls'
+    def __rshift__(self, o):
+        return 'rs'
+    def __rrshift__(self, o):
+        return 'rrs'
+    def __invert__(self):
+        return 'inv'
+n = N()
+print(n & 1, 1 & n, n | 1, 1 | n, n ^ 1, 1 ^ n)
+print(n << 1, 1 << n, n >> 1, 1 >> n, ~n)]=], "and rand or ror xor rxor|ls rls rs rrs inv" },
+	{ [=[
+class B:
+    def __init__(self):
+        self.log = []
+    def __iand__(self, o):
+        self.log.append('iand')
+        return self
+    def __ior__(self, o):
+        self.log.append('ior')
+        return self
+    def __ixor__(self, o):
+        self.log.append('ixor')
+        return self
+    def __ilshift__(self, o):
+        self.log.append('ils')
+        return self
+    def __irshift__(self, o):
+        self.log.append('irs')
+        return self
+b = B()
+b &= 1
+b |= 1
+b ^= 1
+b <<= 1
+b >>= 1
+print(b.log)]=], "['iand', 'ior', 'ixor', 'ils', 'irs']" },
+
+	-- arithmetic dunders, reflected and in-place
+	{ [=[
+class V:
+    def __add__(self, o):
+        return 'add'
+    def __radd__(self, o):
+        return 'radd'
+    def __sub__(self, o):
+        return 'sub'
+    def __rsub__(self, o):
+        return 'rsub'
+    def __mul__(self, o):
+        return 'mul'
+    def __rmul__(self, o):
+        return 'rmul'
+    def __truediv__(self, o):
+        return 'div'
+    def __rtruediv__(self, o):
+        return 'rdiv'
+    def __floordiv__(self, o):
+        return 'fdiv'
+    def __rfloordiv__(self, o):
+        return 'rfdiv'
+    def __mod__(self, o):
+        return 'mod'
+    def __rmod__(self, o):
+        return 'rmod'
+    def __pow__(self, o):
+        return 'pow'
+    def __rpow__(self, o):
+        return 'rpow'
+v = V()
+print(v + 1, v - 1, v * 1, v / 1, v // 1, v % 1, v ** 1)
+print(1 + v, 1 - v, 1 * v, 1 / v, 1 // v, 1 % v, 1 ** v)]=], "add sub mul div fdiv mod pow|radd rsub rmul rdiv rfdiv rmod rpow" },
+	{ "class R:\n    def __radd__(self, o):\n        return 1\nR() + R()", error = "unsupported operand" },
+
+	-- builtins
+	{ "print(len([1, 2]), len({'a': 1}), int('42') + 1, int(3.9), float('2.5'), isinstance(3, int))", "2 1 43 3 2.5 True" },
+
+	-- hashing, formatting, conversions
+	{ [=[
+class K:
+    def __init__(self, n):
+        self.n = n
+    def __eq__(self, o):
+        return self.n == o.n
+    def __hash__(self):
+        return hash(self.n)
+d = {K(1): 'a'}
+d[K(1)] = 'b'
+print(len(d), d[K(1)], K(1) in d, d.get(K(1)), d.pop(K(1)), len(d))]=], "1 b True b b 0" },
+	{ "class E:\n    def __eq__(self, o):\n        return True\nhash(E())", error = "unhashable" },
+	{ "class F:\n    def __format__(self, spec):\n        return 'F<' + spec + '>'\nprint(f'{F()} {F():x}', format(F(), 'y'), format(3.14159, '.2f'))", "F<> F<x> F<y> 3.14" },
+	{ [=[
+import math
+from math import floor
+class N:
+    def __int__(self):
+        return 7
+    def __float__(self):
+        return 1.5
+    def __index__(self):
+        return 1
+    def __round__(self, d=None):
+        return 'round'
+    def __floor__(self):
+        return 'floor'
+    def __ceil__(self):
+        return 'ceil'
+    def __trunc__(self):
+        return 9
+    def __pos__(self):
+        return 'pos'
+    def __divmod__(self, o):
+        return 'dm'
+    def __rdivmod__(self, o):
+        return 'rdm'
+n = N()
+print(int(n), float(n), [10, 20][n], round(n), floor(n), math.ceil(n), math.trunc(n), +n)
+print(divmod(n, 1), divmod(1, n), divmod(7, 2), +5)]=], "7 1.5 20 round floor ceil 9 pos|dm rdm (3, 1) 5" },
+	{ "class M:\n    def __matmul__(self, o):\n        return 'mm'\n    def __rmatmul__(self, o):\n        return 'rmm'\n    def __imatmul__(self, o):\n        return 'imm'\nm = M()\nprint(m @ 1, 1 @ m)\nm @= 1\nprint(m)", "mm rmm|imm" },
+	{ "class R:\n    def __reversed__(self):\n        return iter([3, 2])\nprint(list(reversed(R())))", "[3, 2]" },
+
+	-- slicing
+	{ [=[
+class S:
+    def __getitem__(self, k):
+        if isinstance(k, slice):
+            return (k.start, k.stop, k.step)
+        return k
+    def __setitem__(self, k, v):
+        print('set', k, v)
+    def __delitem__(self, k):
+        print('del', k)
+s = S()
+print(s[1:3], s[::2], s[5])
+s[1:2] = 9
+del s[:4]]=], "(1, 3, None) (None, None, 2) 5|set slice(1, 2, None) 9|del slice(None, 4, None)" },
+	{ "x = [0, 1, 2, 3, 4]\nx[1:3] = [9]\nprint(x)\ndel x[:2]\nprint(x, x[slice(1, None)], 'abc'[slice(2)])", "[0, 9, 3, 4]|[3, 4] [4] ab" },
+
+	-- attribute hooks
+	{ [=[
+class A:
+    def __getattr__(self, name):
+        return 'missing ' + name
+    def __setattr__(self, name, value):
+        print('set', name)
+        super().__setattr__(name, value)
+    def __delattr__(self, name):
+        print('del', name)
+        object.__delattr__(self, name)
+a = A()
+a.x = 1
+a.x += 1
+print(a.x, a.y)
+del a.x
+print(a.x)]=], "set x|set x|2 missing y|del x|missing x" },
+	{ [=[
+class G:
+    def __getattribute__(self, name):
+        if name == 'secret':
+            return 's'
+        return super().__getattribute__(name)
+    def __getattr__(self, name):
+        return 'fallback'
+g = G()
+g.a = 1
+print(g.secret, g.a, g.zzz)]=], "s 1 fallback" },
+
+	-- class hooks
+	{ [=[
+class One:
+    saved = None
+    def __new__(cls, v):
+        if cls.saved is None:
+            cls.saved = super().__new__(cls)
+        return cls.saved
+    def __init__(self, v):
+        self.v = v
+a = One(1)
+b = One(2)
+print(a is b, a.v)]=], "True 2" },
+	{ [=[
+class Base:
+    def __init_subclass__(cls, tag='none'):
+        cls.tag = tag
+    def __class_getitem__(cls, k):
+        return cls.__name__ + '[' + k + ']'
+class C(Base, tag='hi'):
+    pass
+print(C.tag, Base['x'], isinstance(C(), object))]=], "hi Base[x] True" },
+	{ [=[
+class D:
+    def __set_name__(self, owner, name):
+        self.name = '_' + name
+    def __get__(self, obj, owner):
+        if obj is None:
+            return 'class'
+        return 'get' + self.name
+    def __set__(self, obj, value):
+        print('desc set', value)
+    def __delete__(self, obj):
+        print('desc del')
+class H:
+    f = D()
+h = H()
+print(h.f, H.f)
+h.f = 5
+del h.f]=], "get_f class|desc set 5|desc del" },
+
+	-- copy
+	{ [=[
+import copy
+class P:
+    def __init__(self):
+        self.l = [1]
+class Q:
+    def __copy__(self):
+        return 'c'
+    def __deepcopy__(self, memo):
+        return 'd'
+p = P()
+a = copy.copy(p)
+b = copy.deepcopy(p)
+p.l.append(2)
+print(a.l, b.l, copy.copy(Q()), copy.deepcopy(Q()))]=], "[1, 2] [1] c d" },
+	-- data types and collections
+	{ "t = (1,)\nprint(t, (), type(t).__name__, {(1, 2): 3}[(1, 2)])", "(1,) () tuple 3" },
+	{ "s = {1, 2}\ns.add(2)\nf = frozenset(s)\nprint(s, {f: 'x'}[frozenset([2, 1])], {1, 1.0, True})", "{1, 2} x {1}" },
+	{ "d = {'b': 1, 'a': 2}\ndel d['b']\nd['b'] = 3\nprint(d, d.keys() & {'a'}, d.keys() == {'a', 'b'})", "{'a': 2, 'b': 3} {'a'} True" },
+	{ "d = {1: 1}\nfor k in d:\n    d[k + 1] = 1", error = "changed size" },
+	{ "s = {1}\nfor x in s:\n    s.add(x + 1)", error = "changed size" },
+	{ "def f(*a):\n    return a\nprint(f(), f(None), f(*[1, 2]))", "() (None,) (1, 2)" },
+	{ "it = iter([1, 2, 3, 4])\nprint(list(zip(it, it)), list(zip([1], 'ab')))", "[(1, 2), (3, 4)] [(1, 'a')]" },
+	{ "list(zip([1], [1, 2], strict=True))", error = "ValueError" },
+	{ "import math\nprint(math.factorial(25), math.isqrt(10**30), pow(2, 100, 97), (10**20).bit_length())", "15511210043330985984000000 1000000000000000 16 67" },
+	{ "print(10**20 + 1 > 1e20, (10**400) / (10**399), len(str(2**20000)))", "True 10.0 6021" },
+	{ "print(10**400 / 1)", error = "OverflowError" },
+	{ "import math\nprint(4 / 2, math.sqrt(16), math.floor(4 / 2), math.fsum([4 / 2, 1]), round(125, -1))", "2.0 4.0 2 3.0 120" },
+	{ "v = Vector3.new(4 / 2, 6 / 2, 0)\nprint(v.X == 2, v.Y == 3)", "True True" },
+}
+
+return function(Interpreter)
+	local passed, failures = 0, {}
+	for index, case in CASES do
+		local lines, done, ok, message = {}, false, false, nil
+		Interpreter.start(case[1], {
+			maxSteps = 50000,
+			output = function(line) table.insert(lines, line) end,
+			onDone = function(success, err) done, ok, message = true, success, err end,
+		})
+		local deadline = os.clock() + 5
+		while not done and os.clock() < deadline do task.wait() end
+		local got = table.concat(lines, "|")
+		local good
+		if case.error then
+			good = done and not ok and string.find(message, case.error, 1, true) ~= nil
+		else
+			good = ok and got == case[2]
+		end
+		if good then passed += 1
+		else table.insert(failures, `#{index}: output={got} error={message} done={done}`) end
+	end
+	return passed, #CASES, failures
+end

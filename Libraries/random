@@ -1,0 +1,710 @@
+local RandomLibrary = {}
+
+RandomLibrary.__signatures = {
+	seed = {
+		{ name = "a", default = true },
+	},
+
+	shuffle = {
+		{ name = "seq" },
+	},
+
+	lognormvariate = {
+		{ name = "mu" },
+		{ name = "sigma" },
+	},
+
+	paretovariate = {
+		{ name = "alpha" },
+	},
+
+	weibullvariate = {
+		{ name = "alpha" },
+		{ name = "beta" },
+	},
+
+	gammavariate = {
+		{ name = "alpha" },
+		{ name = "beta" },
+	},
+
+	betavariate = {
+		{ name = "alpha" },
+		{ name = "beta" },
+	},
+
+	vonmisesvariate = {
+		{ name = "mu" },
+		{ name = "kappa" },
+	},
+
+	triangular = {
+		{ name = "low", default = true },
+		{ name = "high", default = true },
+		{ name = "mode", default = true },
+	},
+
+	uniform = {
+		{ name = "a" },
+		{ name = "b" },
+	},
+
+	binomialvariate = {
+		{ name = "n" },
+		{ name = "p" },
+	},
+
+	expovariate = {
+		{ name = "lambd" },
+	},
+
+	normalvariate = {
+		{ name = "mu" },
+		{ name = "sigma" },
+	},
+
+	gauss = {
+		{ name = "mu" },
+		{ name = "sigma" },
+	},
+
+	getstate = {},
+
+	setstate = {
+		{ name = "state" },
+	},
+
+	getrandbits = {
+		{ name = "k" },
+	},
+
+	randbytes = {
+		{ name = "n" },
+	},
+
+	randint = {
+		{ name = "a" },
+		{ name = "b" },
+	},
+
+	random = {},
+
+	choice = {
+		{ name = "seq" },
+	},
+
+	choices = {
+		{ name = "population" },
+		{ name = "weights", default = true },
+		{ name = "cum_weights", default = true },
+		{ name = "k", default = true },
+	},
+
+	sample = {
+		{ name = "population" },
+		{ name = "k" },
+	},
+
+	randrange = {
+		{ name = "start" },
+		{ name = "stop", default = true },
+		{ name = "step", default = true },
+	},
+}
+
+-- Internal PRNG: 32-bit xorshift
+local State = 2463534242
+local MOD = 4294967296
+local MAX_SAFE_INTEGER = 9007199254740991
+local GaussNext = nil
+
+local function isFinite(Number)
+	return type(Number) == "number"
+		and Number == Number
+		and Number ~= math.huge
+		and Number ~= -math.huge
+end
+
+local function nextUInt32()
+	local x = State
+
+	x = bit32.bxor(x, bit32.lshift(x, 13))
+	x = bit32.bxor(x, bit32.rshift(x, 17))
+	x = bit32.bxor(x, bit32.lshift(x, 5))
+
+	State = x
+
+	return x
+end
+
+local function nextBits(k)
+	local Result = 0
+
+	while k > 0 do
+		local Chunk = math.min(k, 32)
+		local Bits = bit32.rshift(nextUInt32(), 32 - Chunk)
+
+		Result = Result * (2 ^ Chunk) + Bits
+		k -= Chunk
+	end
+
+	return Result
+end
+
+local function nextFloat()
+	return nextUInt32() / MOD
+end
+
+-- Unbiased integer generation using rejection sampling
+local function nextInt(a, b)
+	assert(a <= b, "Empty range")
+
+	local Width = b - a + 1
+
+	assert(Width >= 1 and Width <= 2 ^ 53,
+		"Integer range is too large")
+
+	local Bits = 0
+	local Domain = 1
+
+	while Domain < Width do
+		Bits += 1
+		Domain *= 2
+	end
+
+	local Limit = math.floor(Domain / Width) * Width
+
+	while true do
+		local Value = nextBits(Bits)
+
+		if Value < Limit then
+			return a + (Value % Width)
+		end
+	end
+end
+
+-- Seed generation
+local function hashString(Value)
+	local Hash = 5381
+
+	for i = 1, #Value do
+		Hash = (Hash * 33 + string.byte(Value, i)) % MOD
+	end
+
+	return Hash
+end
+
+RandomLibrary.seed = function(a)
+	if a == nil then
+		a = tostring(os.time()) .. ":" .. tostring(os.clock())
+	end
+
+	local s
+
+	if type(a) == "number" then
+		assert(isFinite(a) and a % 1 == 0
+			and math.abs(a) <= MAX_SAFE_INTEGER,
+			"Expected a safe integer seed")
+
+		s = a % MOD
+
+	elseif type(a) == "string" then
+		s = hashString(a)
+
+	else
+		error("Seed must be a number or string")
+	end
+
+	if s == 0 then
+		s = 2463534242
+	end
+
+	State = s
+end
+
+RandomLibrary.shuffle = function(seq)
+	for i = #seq, 2, -1 do
+		local j = nextInt(1, i)
+		seq[i], seq[j] = seq[j], seq[i]
+	end
+end
+
+RandomLibrary.lognormvariate = function(Mu, Sigma)
+	local Normal = RandomLibrary.normalvariate(Mu, Sigma)
+	return math.exp(Normal)
+end
+
+RandomLibrary.paretovariate = function(Alpha)
+	assert(isFinite(Alpha) and Alpha > 0,
+		"Alpha must be a positive finite number")
+
+	local U = nextFloat()
+
+	if U == 0 then
+		U = 1 / 4294967296
+	end
+
+	return 1 / (U ^ (1 / Alpha))
+end
+
+RandomLibrary.weibullvariate = function(Alpha, Beta)
+	assert(isFinite(Alpha) and Alpha > 0
+		and isFinite(Beta) and Beta > 0,
+		"Alpha and beta must be positive finite numbers")
+
+	local U = nextFloat()
+
+	if U == 1 then
+		U = 1 - 1 / 4294967296
+	end
+
+	return Alpha * ((-math.log(1 - U)) ^ (1 / Beta))
+end
+
+RandomLibrary.gammavariate = function(Alpha, Beta)
+	assert(isFinite(Alpha) and Alpha > 0
+		and isFinite(Beta) and Beta > 0,
+		"Alpha and beta must be positive finite numbers")
+
+	if Alpha < 1 then
+		local U = nextFloat()
+		if U == 0 then
+			U = 1 / 4294967296
+		end
+
+		return RandomLibrary.gammavariate(Alpha + 1, Beta)
+			* (U ^ (1 / Alpha))
+	end
+
+	if Alpha == 1 then
+		local U = nextFloat()
+		if U == 0 then
+			U = 1 / 4294967296
+		end
+
+		return -Beta * math.log(U)
+	end
+
+	local D = Alpha - 1 / 3
+	local C = 1 / math.sqrt(9 * D)
+
+	while true do
+		local Z = RandomLibrary.normalvariate(0, 1)
+		local V = 1 + C * Z
+
+		if V > 0 then
+			V = V ^ 3
+
+			local U = nextFloat()
+
+			if U < 1 - 0.0331 * (Z ^ 4)
+				or math.log(U) < 0.5 * Z * Z + D * (1 - V + math.log(V)) then
+				return Beta * D * V
+			end
+		end
+	end
+end
+
+RandomLibrary.betavariate = function(Alpha, Beta)
+	assert(isFinite(Alpha) and Alpha > 0
+		and isFinite(Beta) and Beta > 0,
+		"Alpha and beta must be positive finite numbers")
+
+	local X = RandomLibrary.gammavariate(Alpha, 1)
+	local Y = RandomLibrary.gammavariate(Beta, 1)
+
+	return X / (X + Y)
+end
+
+RandomLibrary.vonmisesvariate = function(Mu, Kappa)
+	assert(isFinite(Mu) and isFinite(Kappa) and Kappa >= 0,
+		"Expected a finite mean and non-negative kappa")
+
+	if Kappa == 0 then
+		return nextFloat() * 2 * math.pi
+	end
+
+	local A = 1 + math.sqrt(1 + 4 * Kappa * Kappa)
+	local B = (A - math.sqrt(2 * A)) / (2 * Kappa)
+	local R = (1 + B * B) / (2 * B)
+
+	while true do
+		local U1 = nextFloat()
+		local Z = math.cos(math.pi * U1)
+		local F = (1 + R * Z) / (R + Z)
+		local C = Kappa * (R - F)
+
+		local U2 = nextFloat()
+
+		if U2 < C * (2 - C)
+			or math.log(C / U2) + 1 - C >= 0 then
+
+			local U3 = nextFloat()
+			local Sign = U3 > 0.5 and 1 or -1
+
+			return Mu + Sign * math.acos(F)
+		end
+	end
+end
+
+RandomLibrary.triangular = function(low, high, mode)
+	low = low or 0
+	high = high or 1
+	mode = mode or (low + high) / 2
+
+	assert(low <= high, "low must be <= high")
+	assert(mode >= low and mode <= high,
+		"mode must be between low and high")
+
+	if low == high then
+		return low
+	end
+
+	local U = nextFloat()
+	local C = (mode - low) / (high - low)
+
+	if U > C then
+		return high - math.sqrt((1 - U) * (high - low) * (high - mode))
+	else
+		return low + math.sqrt(U * (high - low) * (mode - low))
+	end
+end
+
+RandomLibrary.uniform = function(a, b)
+	assert(isFinite(a) and isFinite(b),
+		"Expected finite numbers")
+
+	return a + (b - a) * nextFloat()
+end
+
+RandomLibrary.binomialvariate = function(N, P)
+	assert(type(N) == "number"
+		and N >= 0
+		and N % 1 == 0
+		and N <= 9007199254740991,
+		"N must be a non-negative safe integer")
+
+	assert(isFinite(P) and P >= 0 and P <= 1,
+		"P must be between 0 and 1")
+
+	if P == 0 then
+		return 0
+	elseif P == 1 then
+		return N
+	end
+
+	local Successes = 0
+
+	for i = 1, N do
+		if nextFloat() < P then
+			Successes += 1
+		end
+	end
+
+	return Successes
+end
+
+RandomLibrary.expovariate = function(Lambda)
+	assert(isFinite(Lambda) and Lambda ~= 0,
+		"Lambda must be a non-zero finite number")
+
+	local U = nextFloat()
+
+	-- Avoid taking the logarithm of zero.
+	if U == 0 then
+		U = 1 / 4294967296
+	end
+
+	return -math.log(1 - U) / Lambda
+end
+
+RandomLibrary.normalvariate = function(Mu, Sigma)
+	assert(isFinite(Mu) and isFinite(Sigma) and Sigma >= 0,
+		"Expected a finite mean and non-negative standard deviation")
+
+	if Sigma == 0 then
+		return Mu
+	end
+
+	local U1 = nextFloat()
+	local U2 = nextFloat()
+
+	if U1 == 0 then
+		U1 = 1 / 4294967296
+	end
+
+	local Z = math.sqrt(-2 * math.log(U1))
+		* math.cos(2 * math.pi * U2)
+
+	return Mu + Z * Sigma
+end
+
+RandomLibrary.gauss = function(Mu, Sigma)
+	assert(isFinite(Mu) and isFinite(Sigma) and Sigma >= 0,
+		"Expected a finite mean and non-negative standard deviation")
+
+	if Sigma == 0 then
+		return Mu
+	end
+
+	if GaussNext ~= nil then
+		local Result = GaussNext
+		GaussNext = nil
+		return Mu + Result * Sigma
+	end
+
+	local U1 = nextFloat()
+	local U2 = nextFloat()
+
+	if U1 == 0 then
+		U1 = 1 / 4294967296
+	end
+
+	local Z = math.sqrt(-2 * math.log(U1))
+	local Angle = 2 * math.pi * U2
+
+	local Z1 = Z * math.cos(Angle)
+	local Z2 = Z * math.sin(Angle)
+
+	GaussNext = Z2
+
+	return Mu + Z1 * Sigma
+end
+
+RandomLibrary.getstate = function()
+	return {1, State}
+end
+
+RandomLibrary.setstate = function(state)
+	assert(type(state) == "table" and #state == 2,
+		"Expected a state object from getstate()")
+
+	assert(state[1] == 1, "Unknown state version")
+
+	assert(type(state[2]) == "number"
+		and state[2] % 1 == 0
+		and state[2] >= 1
+		and state[2] < MOD,
+		"Invalid state value")
+
+	State = state[2]
+end
+
+RandomLibrary.getrandbits = function(k)
+	assert(type(k) == "number"
+		and k >= 0
+		and k <= 53
+		and k % 1 == 0,
+		"Expected an integer between 0 and 53")
+
+	return nextBits(k)
+end
+
+RandomLibrary.randbytes = function(n)
+	assert(type(n) == "number"
+		and n >= 0
+		and n % 1 == 0,
+		"Expected a non-negative integer")
+
+	local Bytes = {}
+
+	while #Bytes < n do
+		local Word = nextUInt32()
+
+		for j = 0, 3 do
+			if #Bytes >= n then
+				break
+			end
+
+			local Byte = bit32.extract(Word, j * 8, 8)
+			Bytes[#Bytes + 1] = string.char(Byte)
+		end
+	end
+
+	return table.concat(Bytes)
+end
+
+RandomLibrary.randint = function(a, b)
+	assert(isFinite(a) and isFinite(b)
+		and a % 1 == 0 and b % 1 == 0,
+		"Expected integers")
+
+	assert(math.abs(a) <= MAX_SAFE_INTEGER
+		and math.abs(b) <= MAX_SAFE_INTEGER,
+		"Integer is too large")
+
+	assert(a <= b, "Empty range for randint()")
+
+	return nextInt(a, b)
+end
+
+RandomLibrary.random = function()
+	return nextFloat()
+end
+
+RandomLibrary.choice = function(seq)
+	local Length = #seq
+
+	assert(Length > 0, "Cannot choose from an empty sequence")
+
+	return seq[nextInt(1, Length)]
+end
+
+local function normalizeWeights(population, weights, cumWeights)
+	assert(weights == nil or cumWeights == nil,
+		"Cannot specify both weights and cum_weights")
+
+	local Length = #population
+
+	assert(Length > 0, "Cannot choose from an empty population")
+
+	local Cumulative = {}
+
+	if cumWeights then
+		assert(#cumWeights == Length,
+			"The number of weights does not match the population")
+
+		local Previous = 0
+
+		for i, Weight in ipairs(cumWeights) do
+			assert(isFinite(Weight) and Weight >= Previous,
+				"Cumulative weights must be finite and non-decreasing")
+
+			Cumulative[i] = Weight
+			Previous = Weight
+		end
+
+	else
+		if weights then
+			assert(#weights == Length,
+				"The number of weights does not match the population")
+		else
+			weights = {}
+
+			for i = 1, Length do
+				weights[i] = 1
+			end
+		end
+
+		local Total = 0
+
+		for i, Weight in ipairs(weights) do
+			assert(isFinite(Weight) and Weight >= 0,
+				"Weights must be finite and non-negative")
+
+			Total += Weight
+
+			assert(isFinite(Total), "Total weight is too large")
+
+			Cumulative[i] = Total
+		end
+	end
+
+	local Total = Cumulative[Length]
+
+	assert(Total > 0, "The total weight must be positive")
+
+	return Cumulative, Total
+end
+
+RandomLibrary.choices = function(population, weights, cumWeights, k)
+	k = k or 1
+
+	assert(type(k) == "number"
+		and k >= 0
+		and k % 1 == 0,
+		"Expected a non-negative integer sample size")
+
+	local Cumulative, Total = normalizeWeights(
+		population,
+		weights,
+		cumWeights
+	)
+
+	local Result = {}
+
+	for i = 1, k do
+		local Target = nextFloat() * Total
+
+		local Low, High = 1, #Cumulative
+
+		while Low < High do
+			local Mid = (Low + High) // 2
+
+			if Cumulative[Mid] <= Target then
+				Low = Mid + 1
+			else
+				High = Mid
+			end
+		end
+
+		Result[i] = population[math.min(Low, #population)]
+	end
+
+	return Result
+end
+
+RandomLibrary.sample = function(population, k)
+	assert(type(k) == "number"
+		and k >= 0
+		and k % 1 == 0,
+		"Expected a non-negative integer sample size")
+
+	assert(k <= #population, "Sample larger than population")
+
+	local Pool = {}
+
+	for i = 1, #population do
+		Pool[i] = population[i]
+	end
+
+	local Result = {}
+
+	for i = 1, k do
+		local Index = nextInt(1, #Pool)
+
+		Result[i] = Pool[Index]
+
+		Pool[Index] = Pool[#Pool]
+		Pool[#Pool] = nil
+	end
+
+	return Result
+end
+
+RandomLibrary.randrange = function(start, stop, step)
+	step = step or 1
+
+	if stop == nil then
+		start, stop = 0, start
+	end
+
+	assert(isFinite(start) and isFinite(stop)
+		and isFinite(step)
+		and start % 1 == 0
+		and stop % 1 == 0
+		and step % 1 == 0,
+		"Expected integer arguments")
+
+	assert(step ~= 0, "Step cannot be zero")
+
+	assert(math.abs(start) <= MAX_SAFE_INTEGER
+		and math.abs(stop) <= MAX_SAFE_INTEGER
+		and math.abs(step) <= MAX_SAFE_INTEGER,
+		"Integer is too large")
+
+	local Width = stop - start
+
+	assert((step > 0 and Width > 0)
+		or (step < 0 and Width < 0),
+		"Empty range for randrange()")
+
+	assert(math.abs(Width) <= MAX_SAFE_INTEGER,
+		"Range is too large")
+
+	local Count = math.floor((math.abs(Width) - 1) / math.abs(step)) + 1
+
+	return start + step * nextInt(0, Count - 1)
+end
+
+return RandomLibrary

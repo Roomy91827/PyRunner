@@ -1,0 +1,82 @@
+--[[
+	TranslationModule: the single entry point for running Python.
+
+	Python is executed by the Interpreter (the parsed program is walked directly). There is no
+	Python -> Luau translation and no loadstring, so the client and the server run code the same way.
+	The old translate-and-loadstring path is archived in ServerStorage.PythonArchive.
+
+	local handle = TranslationModule.start(source, {
+		output = function(line) end,            -- called for every printed line
+		onDone = function(success, message) end,
+		maxSteps = 3000000,                      -- optional
+	})
+	handle:Stop()
+
+	local result = TranslationModule.Check(source)   -- parses and analyzes without running
+	result.Success  -- boolean
+	result.Results  -- { { Type = "Error", ErrorType, Message, Line, Column, Text } }
+]]
+local AST = require(script.AST)
+local Lexer = require(script.Lexer)
+local Parser = require(script.Parser)
+local Analyzer = require(script.Analyzer)
+local Interpreter = require(script.Interpreter)
+
+local TranslationModule = {}
+
+TranslationModule.start = Interpreter.start
+TranslationModule.Run = Interpreter.start
+
+function TranslationModule.Check(sourceCode)
+	local results = {}
+	local lines = {}
+
+	local function push(errorType, message, line, column)
+		table.insert(results, {
+			Type = "Error",
+			ErrorType = errorType,
+			Message = message,
+			Line = line or 1,
+			Column = column or 1,
+			Text = lines[line or 1] or "",
+		})
+	end
+
+	if type(sourceCode) ~= "string" then
+		push("TypeError", "source code must be a string, got " .. typeof(sourceCode), 1, 1)
+		return { Success = false, Results = results }
+	end
+
+	lines = string.split((string.gsub(sourceCode, "\r\n?", "\n")), "\n")
+
+	local ok, problem = pcall(function()
+		local module = Parser.parse(Lexer.tokenize(sourceCode))
+		local diagnostics = {
+			errors = 0,
+			warn = function() end,
+			error = function(kind, message, node)
+				push(kind, message, node and node.line, node and node.col)
+			end,
+			add = function(p)
+				push(p.ErrorType, p.Message, p.Line, p.Column)
+			end,
+		}
+		Analyzer.analyze(module, diagnostics)
+	end)
+
+	if not ok then
+		if type(problem) == "table" and problem.isTranslationError then
+			push(problem.ErrorType, problem.Message, problem.Line, problem.Column)
+		else
+			push("InternalError", tostring(problem), 1, 1)
+		end
+	end
+
+	return { Success = #results == 0, Results = results }
+end
+
+function TranslationModule.TranslatePythonToLua()
+	error("TranslatePythonToLua was removed: Python now runs on the Interpreter. "
+		.. "The old path is archived in ServerStorage.PythonArchive.", 2)
+end
+return TranslationModule

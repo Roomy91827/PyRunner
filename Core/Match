@@ -1,0 +1,102 @@
+-- Match: structural pattern matching for `match` / `case`.
+return function(ctx)
+	local py, fail = ctx.py, ctx.fail
+	-- Builtin types whose single positional sub-pattern matches the value itself: case int(x)
+	local SELF_MATCHING = { int = true, float = true, str = true, bool = true, list = true, tuple = true, dict = true, set = true }
+
+	local function match(pattern, value, scope, bound)
+		ctx.step(pattern)
+		local k = pattern.kind
+		if k == "MatchValue" then
+			return ctx.equal(value, ctx.evaluate(pattern.value, scope))
+		elseif k == "MatchSingleton" then
+			if pattern.value == "None" then return value == nil end
+			return value == (pattern.value == "True")
+		elseif k == "MatchCapture" then
+			if pattern.name then bound[pattern.name] = py.store(value) end
+			return true
+		elseif k == "MatchAs" then
+			if not match(pattern.pattern, value, scope, bound) then return false end
+			bound[pattern.name] = py.store(value)
+			return true
+		elseif k == "MatchOr" then
+			for _, option in pattern.patterns do
+				local trial = {}
+				if match(option, value, scope, trial) then
+					for name, v in trial do bound[name] = v end
+					return true
+				end
+			end
+			return false
+		elseif k == "MatchSequence" then
+			if not (ctx.isList(value) or ctx.isTuple(value)) then return false end
+			local star
+			for i, p in pattern.patterns do
+				if p.kind == "MatchStar" then star = i end
+			end
+			local count, wanted = #value, #pattern.patterns
+			if (not star and count ~= wanted) or (star and count < wanted - 1) then return false end
+			for i, p in pattern.patterns do
+				if i == star then
+					if p.name then
+						bound[p.name] = py.newList(table.move(value, i, count - (wanted - i), 1, {}))
+					end
+				else
+					local at = if star and i > star then count - (wanted - i) else i
+					if not match(p, py.load(value[at]), scope, bound) then return false end
+				end
+			end
+			return true
+		elseif k == "MatchMapping" then
+			if not ctx.isDict(value) then return false end
+			local used = {}
+			for _, entry in pattern.entries do
+				local key = ctx.dictKey(ctx.evaluate(entry.key, scope))
+				local item = rawget(value, key)
+				if item == nil or not match(entry.pattern, py.load(item), scope, bound) then return false end
+				used[key] = true
+			end
+			if pattern.rest then
+				local rest = {}
+				for key, item in pairs(value) do
+					if not used[key] then rest[key] = item end
+				end
+				bound[pattern.rest] = py.newDict(rest)
+			end
+			return true
+		elseif k == "MatchClass" then
+			local class = ctx.evaluate(pattern.cls, scope)
+			if not ctx.isInstance(value, class) then return false end
+			local selfMatching = type(class) == "function" and SELF_MATCHING[ctx.typeName(class)]
+			local names = nil
+			if #pattern.positional > 0 then
+				if selfMatching then
+					if #pattern.positional > 1 then fail("TypeError: this class accepts 1 positional sub-pattern") end
+					if not match(pattern.positional[1], value, scope, bound) then return false end
+				else
+					local declared = type(class) == "table" and class.attrs.__match_args__
+					names = declared or {}
+					if #pattern.positional > #names then
+						fail("TypeError: class accepts " .. #names .. " positional sub-patterns (define __match_args__)")
+					end
+				end
+			end
+			if names then
+				for i, p in pattern.positional do
+					local found, item = ctx.tryAttribute(value, names[i])
+					if not found or not match(p, item, scope, bound) then return false end
+				end
+			end
+			for _, keyword in pattern.keywords do
+				local found, item = ctx.tryAttribute(value, keyword.attribute)
+				if not found or not match(keyword.pattern, item, scope, bound) then return false end
+			end
+			return true
+		elseif k == "MatchStar" then
+			fail("SyntaxError: a star pattern is only valid inside a sequence")
+		end
+		return false
+	end
+
+	return match
+end

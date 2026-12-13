@@ -1,0 +1,1450 @@
+local String = {}
+
+local ASCII_LOWERCASE = "abcdefghijklmnopqrstuvwxyz"
+local ASCII_UPPERCASE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+local LOWER_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+String.__signatures = {
+	capitalize = {{name = "s"}},
+	-- The first parameter is not named "s": capwords is a module function, not a str method.
+	capwords = {
+		{name = "text"},
+		{name = "sep", default = true},
+	},
+	casefold = {{name = "s"}},
+	count = {
+		{name = "s"},
+		{name = "sub"},
+		{name = "start", default = true},
+		{name = "end_", default = true},
+	},
+	endswith = {
+		{name = "s"},
+		{name = "suffix"},
+		{name = "start", default = true},
+		{name = "end_", default = true},
+	},
+	format_map = {
+		{name = "s"},
+		{name = "mapping"},
+	},
+	index = {
+		{name = "s"},
+		{name = "sub"},
+		{name = "start", default = true},
+		{name = "end_", default = true},
+	},
+	isalpha = {{name = "s"}},
+	isascii = {{name = "s"}},
+	isdecimal = {{name = "s"}},
+	isdigit = {{name = "s"}},
+	isidentifier = {{name = "s"}},
+	isnumeric = {{name = "s"}},
+	isprintable = {{name = "s"}},
+	istitle = {{name = "s"}},
+	join = {
+		{name = "s"},
+		{name = "iterable"},
+	},
+	lstrip = {
+		{name = "s"},
+		{name = "chars", default = true},
+	},
+	maketrans = {
+		{name = "x"},
+		{name = "y", default = true},
+		{name = "z", default = true},
+	},
+	partition = {
+		{name = "s"},
+		{name = "sep"},
+	},
+	replace = {
+		{name = "s"},
+		{name = "old"},
+		{name = "new"},
+		{name = "count", default = true},
+	},
+	rpartition = {
+		{name = "s"},
+		{name = "sep"},
+	},
+	rsplit = {
+		{name = "s"},
+		{name = "sep", default = true},
+		{name = "maxsplit", default = true},
+	},
+	rstrip = {
+		{name = "s"},
+		{name = "chars", default = true},
+	},
+	splitlines = {
+		{name = "s"},
+		{name = "keepends", default = true},
+	},
+	startswith = {
+		{name = "s"},
+		{name = "prefix"},
+		{name = "start", default = true},
+		{name = "end_", default = true},
+	},
+	strip = {
+		{name = "s"},
+		{name = "chars", default = true},
+	},
+	translate = {
+		{name = "s"},
+		{name = "table"},
+	},
+
+	-- Existing methods
+	title = {{name = "s"}},
+	swapcase = {{name = "s"}},
+	center = {
+		{name = "s"},
+		{name = "width"},
+		{name = "fillchar", default = true},
+	},
+	ljust = {
+		{name = "s"},
+		{name = "width"},
+		{name = "fillchar", default = true},
+	},
+	rjust = {
+		{name = "s"},
+		{name = "width"},
+		{name = "fillchar", default = true},
+	},
+	zfill = {
+		{name = "s"},
+		{name = "width"},
+	},
+	rfind = {
+		{name = "s"},
+		{name = "sub"},
+	},
+	rindex = {
+		{name = "s"},
+		{name = "sub"},
+	},
+	removeprefix = {
+		{name = "s"},
+		{name = "prefix"},
+	},
+	removesuffix = {
+		{name = "s"},
+		{name = "suffix"},
+	},
+	expandtabs = {
+		{name = "s"},
+		{name = "tabsize", default = true},
+	},
+	isalnum = {{name = "s"}},
+	isspace = {{name = "s"}},
+	isupper = {{name = "s"}},
+	islower = {{name = "s"}},
+}
+
+String.ascii_lowercase = ASCII_LOWERCASE
+String.ascii_uppercase = ASCII_UPPERCASE
+String.ascii_letters = ASCII_LOWERCASE .. ASCII_UPPERCASE
+String.digits = "0123456789"
+String.hexdigits = "0123456789abcdefABCDEF"
+String.octdigits = "01234567"
+String.punctuation = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+String.whitespace = " \t\n\r\v\f"
+String.printable = String.digits
+	.. String.ascii_letters
+	.. String.punctuation
+	.. String.whitespace
+
+local function checkString(value, name)
+	assert(
+		type(value) == "string",
+		"TypeError: expected a string for '" .. name .. "'"
+	)
+
+	return value
+end
+
+local function checkInteger(value, name)
+	assert(
+		type(value) == "number" and value % 1 == 0,
+		"TypeError: expected an integer for '" .. name .. "'"
+	)
+
+	return value
+end
+
+local function checkIndex(value, name)
+	if value == nil then
+		return nil
+	end
+
+	return checkInteger(value, name)
+end
+
+local function charLength(s)
+	return utf8.len(s) or #s
+end
+
+local function characters(s)
+	local result = {}
+
+	for _, codepoint in utf8.codes(s) do
+		table.insert(result, utf8.char(codepoint))
+	end
+
+	return result
+end
+
+local function normalizeIndex(index, length)
+	if index == nil then
+		return 0
+	end
+
+	if index < 0 then
+		return math.max(0, length + index)
+	end
+
+	return math.min(index, length)
+end
+
+local function getRange(s, startIndex, endIndex)
+	local length = charLength(s)
+
+	startIndex = normalizeIndex(startIndex, length)
+	endIndex = if endIndex == nil then length else normalizeIndex(endIndex, length)
+
+	if endIndex < startIndex then
+		endIndex = startIndex
+	end
+
+	return startIndex, endIndex
+end
+
+local function sliceString(s, startIndex, endIndex)
+	local chars = characters(s)
+
+	local result = {}
+
+	for i = startIndex + 1, endIndex do
+		table.insert(result, chars[i])
+	end
+
+	return table.concat(result)
+end
+
+local function isAsciiLetter(c)
+	return c:match("^[A-Za-z]$") ~= nil
+end
+
+local function isAsciiDigit(c)
+	return c:match("^%d$") ~= nil
+end
+
+local function isAsciiAlphaNumeric(c)
+	return isAsciiLetter(c) or isAsciiDigit(c)
+end
+
+local function isWhitespace(c)
+	return c:match("^%s$") ~= nil
+end
+
+String.isascii = function(s)
+	checkString(s, "s")
+
+	for i = 1, #s do
+		if string.byte(s, i) > 127 then
+			return false
+		end
+	end
+
+	return true
+end
+
+String.isalpha = function(s)
+	checkString(s, "s")
+
+	if s == "" then
+		return false
+	end
+
+	for _, c in ipairs(characters(s)) do
+		if not isAsciiLetter(c) then
+			return false
+		end
+	end
+
+	return true
+end
+
+String.isalnum = function(s)
+	checkString(s, "s")
+
+	if s == "" then
+		return false
+	end
+
+	for _, c in ipairs(characters(s)) do
+		if not isAsciiAlphaNumeric(c) then
+			return false
+		end
+	end
+
+	return true
+end
+
+String.isdecimal = function(s)
+	checkString(s, "s")
+
+	if s == "" then
+		return false
+	end
+
+	for _, c in ipairs(characters(s)) do
+		if not isAsciiDigit(c) then
+			return false
+		end
+	end
+
+	return true
+end
+
+String.isdigit = function(s)
+	return String.isdecimal(s)
+end
+
+String.isnumeric = function(s)
+	return String.isdecimal(s)
+end
+
+String.isidentifier = function(s)
+	checkString(s, "s")
+
+	if s == "" then
+		return false
+	end
+
+	local chars = characters(s)
+
+	if chars[1] ~= "_" and not isAsciiLetter(chars[1]) then
+		return false
+	end
+
+	for i = 2, #chars do
+		if chars[i] ~= "_" and not isAsciiAlphaNumeric(chars[i]) then
+			return false
+		end
+	end
+
+	return true
+end
+
+String.isprintable = function(s)
+	checkString(s, "s")
+
+	for _, codepoint in utf8.codes(s) do
+		if codepoint < 32 or (codepoint >= 127 and codepoint <= 159) then
+			return false
+		end
+	end
+
+	return true
+end
+
+String.isspace = function(s)
+	checkString(s, "s")
+	return #s > 0 and string.match(s, "^%s+$") ~= nil
+end
+
+String.isupper = function(s)
+	checkString(s, "s")
+
+	return #s > 0
+		and string.match(s, "%u") ~= nil
+		and string.match(s, "%l") == nil
+end
+
+String.islower = function(s)
+	checkString(s, "s")
+
+	return #s > 0
+		and string.match(s, "%l") ~= nil
+		and string.match(s, "%u") == nil
+end
+
+String.istitle = function(s)
+	checkString(s, "s")
+
+	local previousWasCased = false
+	local foundCased = false
+
+	for _, c in ipairs(characters(s)) do
+		local upper = string.upper(c)
+		local lower = string.lower(c)
+		local isUpper = upper ~= lower and c == upper
+		local isLower = upper ~= lower and c == lower
+		local isCased = isUpper or isLower
+
+		if isCased then
+			foundCased = true
+
+			if previousWasCased and isUpper then
+				return false
+			end
+
+			if not previousWasCased and isLower then
+				return false
+			end
+		end
+
+		previousWasCased = isCased
+	end
+
+	return foundCased
+end
+
+String.capitalize = function(s)
+	checkString(s, "s")
+
+	if s == "" then
+		return s
+	end
+
+	local chars = characters(s)
+	chars[1] = string.upper(chars[1])
+
+	for i = 2, #chars do
+		chars[i] = string.lower(chars[i])
+	end
+
+	return table.concat(chars)
+end
+
+String.capwords = function(text, sep)
+	checkString(text, "s")
+
+	local words = {}
+
+	if sep == nil then
+		for word in string.gmatch(text, "%S+") do
+			table.insert(words, String.capitalize(word))
+		end
+
+		return table.concat(words, " ")
+	end
+
+	checkString(sep, "sep")
+
+	if sep == "" then
+		error("ValueError: empty separator", 2)
+	end
+
+	for _, word in ipairs(string.split(text, sep)) do
+		table.insert(words, String.capitalize(word))
+	end
+
+	return table.concat(words, sep)
+end
+
+String.casefold = function(s)
+	checkString(s, "s")
+
+	-- ASCII case folding.
+	-- Full Unicode case folding requires Unicode data.
+	return string.lower(s)
+end
+
+String.title = function(s)
+	checkString(s, "s")
+
+	local result = {}
+	local previousWasLetter = false
+
+	for _, c in ipairs(characters(s)) do
+		local isLetter = isAsciiLetter(c)
+
+		if isLetter and not previousWasLetter then
+			table.insert(result, string.upper(c))
+		else
+			table.insert(result, string.lower(c))
+		end
+
+		previousWasLetter = isLetter
+	end
+
+	return table.concat(result)
+end
+
+String.swapcase = function(s)
+	checkString(s, "s")
+
+	local result = {}
+
+	for _, c in ipairs(characters(s)) do
+		local upper = string.upper(c)
+
+		if upper ~= c then
+			table.insert(result, upper)
+		else
+			table.insert(result, string.lower(c))
+		end
+	end
+
+	return table.concat(result)
+end
+
+String.count = function(s, sub, startIndex, endIndex)
+	checkString(s, "s")
+	checkString(sub, "sub")
+
+	local startAt, endAt = getRange(s, startIndex, endIndex)
+	local section = sliceString(s, startAt, endAt)
+
+	if sub == "" then
+		return charLength(section) + 1
+	end
+
+	local count = 0
+	local position = 1
+
+	while true do
+		local found = string.find(section, sub, position, true)
+
+		if not found then
+			break
+		end
+
+		count += 1
+		position = found + #sub
+	end
+
+	return count
+end
+
+String.index = function(s, sub, startIndex, endIndex)
+	checkString(s, "s")
+	checkString(sub, "sub")
+
+	local startAt, endAt = getRange(s, startIndex, endIndex)
+	local section = sliceString(s, startAt, endAt)
+
+	local found = string.find(section, sub, 1, true)
+
+	if not found then
+		error("ValueError: substring not found", 2)
+	end
+
+	return startAt + charLength(string.sub(section, 1, found - 1))
+end
+
+String.rfind = function(s, sub)
+	checkString(s, "s")
+	checkString(sub, "sub")
+
+	if sub == "" then
+		return charLength(s)
+	end
+
+	local last = nil
+	local position = 1
+
+	while true do
+		local found = string.find(s, sub, position, true)
+
+		if not found then
+			break
+		end
+
+		last = found
+		position = found + 1
+	end
+
+	if not last then
+		return -1
+	end
+
+	return charLength(string.sub(s, 1, last - 1))
+end
+
+String.rindex = function(s, sub)
+	local result = String.rfind(s, sub)
+
+	if result == -1 then
+		error("ValueError: substring not found", 2)
+	end
+
+	return result
+end
+
+String.startswith = function(s, prefix, startIndex, endIndex)
+	checkString(s, "s")
+
+	if type(prefix) == "table" then
+		for _, value in ipairs(prefix) do
+			if String.startswith(s, value, startIndex, endIndex) then
+				return true
+			end
+		end
+
+		return false
+	end
+
+	checkString(prefix, "prefix")
+
+	local startAt, endAt = getRange(s, startIndex, endIndex)
+	local section = sliceString(s, startAt, endAt)
+
+	return string.sub(section, 1, #prefix) == prefix
+end
+
+String.endswith = function(s, suffix, startIndex, endIndex)
+	checkString(s, "s")
+
+	if type(suffix) == "table" then
+		for _, value in ipairs(suffix) do
+			if String.endswith(s, value, startIndex, endIndex) then
+				return true
+			end
+		end
+
+		return false
+	end
+
+	checkString(suffix, "suffix")
+
+	local startAt, endAt = getRange(s, startIndex, endIndex)
+	local section = sliceString(s, startAt, endAt)
+
+	if suffix == "" then
+		return true
+	end
+
+	return string.sub(section, -#suffix) == suffix
+end
+
+String.removeprefix = function(s, prefix)
+	checkString(s, "s")
+	checkString(prefix, "prefix")
+
+	if prefix ~= "" and string.sub(s, 1, #prefix) == prefix then
+		return string.sub(s, #prefix + 1)
+	end
+
+	return s
+end
+
+String.removesuffix = function(s, suffix)
+	checkString(s, "s")
+	checkString(suffix, "suffix")
+
+	if suffix ~= "" and string.sub(s, -#suffix) == suffix then
+		return string.sub(s, 1, #s - #suffix)
+	end
+
+	return s
+end
+
+local function makeCharacterSet(chars)
+	local set = {}
+
+	for _, c in ipairs(characters(chars)) do
+		set[c] = true
+	end
+
+	return set
+end
+
+String.lstrip = function(s, chars)
+	checkString(s, "s")
+
+	if chars == nil then
+		chars = " \t\n\r\v\f"
+	else
+		checkString(chars, "chars")
+	end
+
+	local set = makeCharacterSet(chars)
+	local result = characters(s)
+	local first = 1
+
+	while first <= #result and set[result[first]] do
+		first += 1
+	end
+
+	return table.concat(result, "", first)
+end
+
+String.rstrip = function(s, chars)
+	checkString(s, "s")
+
+	if chars == nil then
+		chars = " \t\n\r\v\f"
+	else
+		checkString(chars, "chars")
+	end
+
+	local set = makeCharacterSet(chars)
+	local result = characters(s)
+	local last = #result
+
+	while last > 0 and set[result[last]] do
+		last -= 1
+	end
+
+	return table.concat(result, "", 1, last)
+end
+
+String.strip = function(s, chars)
+	return String.rstrip(String.lstrip(s, chars), chars)
+end
+
+String.partition = function(s, sep)
+	checkString(s, "s")
+	checkString(sep, "sep")
+
+	assert(sep ~= "", "ValueError: empty separator")
+
+	local found = string.find(s, sep, 1, true)
+
+	if not found then
+		return {s, "", ""}
+	end
+
+	return {
+		string.sub(s, 1, found - 1),
+		sep,
+		string.sub(s, found + #sep),
+	}
+end
+
+String.rpartition = function(s, sep)
+	checkString(s, "s")
+	checkString(sep, "sep")
+
+	assert(sep ~= "", "ValueError: empty separator")
+
+	local found = nil
+	local position = 1
+
+	while true do
+		local at = string.find(s, sep, position, true)
+
+		if not at then
+			break
+		end
+
+		found = at
+		position = at + 1
+	end
+
+	if not found then
+		return {"", "", s}
+	end
+
+	return {
+		string.sub(s, 1, found - 1),
+		sep,
+		string.sub(s, found + #sep),
+	}
+end
+
+String.rsplit = function(s, sep, maxsplit)
+	checkString(s, "s")
+
+	if maxsplit ~= nil then
+		maxsplit = checkInteger(maxsplit, "maxsplit")
+	end
+
+	if sep == nil then
+		local words = {}
+
+		for word in string.gmatch(s, "%S+") do
+			table.insert(words, word)
+		end
+
+		if maxsplit == nil or maxsplit < 0 then
+			local reversed = {}
+
+			for i = #words, 1, -1 do
+				table.insert(reversed, words[i])
+			end
+
+			return reversed
+		end
+
+		local result = {}
+		local splitCount = 0
+
+		for i = #words, 1, -1 do
+			if splitCount < maxsplit then
+				table.insert(result, 1, words[i])
+				splitCount += 1
+			else
+				local remainder = table.concat(words, " ", 1, i)
+				table.insert(result, 1, remainder)
+				break
+			end
+		end
+
+		return result
+	end
+
+	checkString(sep, "sep")
+	assert(sep ~= "", "ValueError: empty separator")
+
+	if maxsplit == 0 then
+		return {s}
+	end
+
+	local parts = {}
+	local position = #s + 1
+	local splits = 0
+
+	while position > 1 and (maxsplit == nil or maxsplit < 0 or splits < maxsplit) do
+		local found = nil
+		local searchEnd = position - 1
+
+		while searchEnd >= 1 do
+			local at = string.find(s, sep, 1, true)
+
+			if not at or at > searchEnd then
+				break
+			end
+
+			found = at
+			break
+		end
+
+		if not found then
+			break
+		end
+
+		table.insert(parts, 1, string.sub(s, found + #sep, position - 1))
+		position = found
+		splits += 1
+	end
+
+	table.insert(parts, 1, string.sub(s, 1, position - 1))
+
+	return parts
+end
+
+String.splitlines = function(s, keepends)
+	checkString(s, "s")
+
+	keepends = keepends == true
+
+	local result = {}
+	local startAt = 1
+	local i = 1
+
+	while i <= #s do
+		local c = string.sub(s, i, i)
+
+		if c == "\n" or c == "\r" then
+			local ending = c
+
+			if c == "\r" and string.sub(s, i + 1, i + 1) == "\n" then
+				ending = "\r\n"
+				i += 1
+			end
+
+			local finish = i
+
+			if not keepends then
+				finish -= #ending
+			end
+
+			table.insert(result, string.sub(s, startAt, finish))
+
+			startAt = i + 1
+		end
+
+		i += 1
+	end
+
+	if startAt <= #s then
+		table.insert(result, string.sub(s, startAt))
+	end
+
+	return result
+end
+
+String.join = function(s, iterable)
+	checkString(s, "s")
+
+	assert(type(iterable) == "table", "TypeError: can only join an iterable")
+
+	local result = {}
+
+	for _, value in ipairs(iterable) do
+		if type(value) ~= "string" then
+			error("TypeError: sequence item: expected str instance", 2)
+		end
+
+		table.insert(result, value)
+	end
+
+	return table.concat(result, s)
+end
+
+String.replace = function(s, old, new, count)
+	checkString(s, "s")
+	checkString(old, "old")
+	checkString(new, "new")
+
+	if count ~= nil then
+		count = checkInteger(count, "count")
+	end
+
+	if count == 0 then
+		return s
+	end
+
+	if old == "" then
+		local chars = characters(s)
+		local result = {}
+		local replacements = 0
+
+		for i = 1, #chars + 1 do
+			if count == nil or count < 0 or replacements < count then
+				table.insert(result, new)
+				replacements += 1
+			end
+
+			if i <= #chars then
+				table.insert(result, chars[i])
+			end
+		end
+
+		return table.concat(result)
+	end
+
+	local result = {}
+	local position = 1
+	local replacements = 0
+
+	while true do
+		if count ~= nil and count >= 0 and replacements >= count then
+			break
+		end
+
+		local found = string.find(s, old, position, true)
+
+		if not found then
+			break
+		end
+
+		table.insert(result, string.sub(s, position, found - 1))
+		table.insert(result, new)
+
+		position = found + #old
+		replacements += 1
+	end
+
+	table.insert(result, string.sub(s, position))
+
+	return table.concat(result)
+end
+
+String.maketrans = function(x, y, z)
+	if type(x) == "table" and y == nil then
+		return x
+	end
+
+	checkString(x, "x")
+	checkString(y, "y")
+
+	assert(charLength(x) == charLength(y),
+		"ValueError: the first two maketrans arguments must have equal length")
+
+	local xChars = characters(x)
+	local yChars = characters(y)
+	local result = {}
+
+	for i, c in ipairs(xChars) do
+		result[utf8.codepoint(c)] = yChars[i]
+	end
+
+	if z ~= nil then
+		checkString(z, "z")
+
+		for _, c in ipairs(characters(z)) do
+			result[utf8.codepoint(c)] = false
+		end
+	end
+
+	return result
+end
+
+-- Dicts store Python None as the Runtime sentinel. Required lazily, only when needed.
+local function isNone(value)
+	return type(value) == "table" and value == require(script.Parent.Parent.Runtime).NONE
+end
+
+String.translate = function(s, translationTable)
+	checkString(s, "s")
+
+	assert(type(translationTable) == "table",
+		"TypeError: translation table must be a mapping")
+
+	local result = {}
+
+	for _, c in ipairs(characters(s)) do
+		local codepoint = utf8.codepoint(c)
+		local replacement = translationTable[codepoint]
+
+		if replacement == nil then
+			table.insert(result, c)
+		elseif replacement == false or isNone(replacement) then
+			-- Deleted character.
+		elseif type(replacement) == "number" then
+			table.insert(result, utf8.char(replacement))
+		elseif type(replacement) == "string" then
+			table.insert(result, replacement)
+		else
+			error("TypeError: translate table must return str, int or None", 2)
+		end
+	end
+
+	return table.concat(result)
+end
+
+local function stringify(value)
+	if value == nil then
+		return "None"
+	end
+
+	if type(value) == "boolean" then
+		return value and "True" or "False"
+	end
+
+	return tostring(value)
+end
+
+local function formatValue(value, conversion, spec)
+	if conversion == "r" then
+		value = "'" .. stringify(value) .. "'"
+	elseif conversion == "a" or conversion == "s" then
+		value = stringify(value)
+	else
+		value = stringify(value)
+	end
+
+	if spec and spec ~= "" then
+		local fill, align, width = string.match(spec, "^(.-)([<>^])(%d+)$")
+
+		if not width then
+			align, width = string.match(spec, "^([<>^]?)(%d+)$")
+			fill = " "
+		end
+
+		if width then
+			width = tonumber(width)
+			fill = fill == "" and " " or fill
+
+			local length = charLength(value)
+			local padding = math.max(0, width - length)
+
+			if align == "<" then
+				value ..= string.rep(fill, padding)
+			elseif align == "^" then
+				local left = math.floor(padding / 2)
+				value = string.rep(fill, left)
+					.. value
+					.. string.rep(fill, padding - left)
+			else
+				value = string.rep(fill, padding) .. value
+			end
+		end
+	end
+
+	return value
+end
+
+local function resolveField(field, args, kwargs, automaticIndex)
+	local name, conversion, spec = string.match(
+		field,
+		"^(.-)!([rsa]):?(.*)$"
+	)
+
+	if not name then
+		name, spec = string.match(field, "^(.-):(.*)$")
+	end
+
+	name = name or field
+	spec = spec or ""
+
+	local value
+
+	if name == "" then
+		value = args[automaticIndex]
+		automaticIndex += 1
+	elseif tonumber(name) then
+		value = args[tonumber(name) + 1]
+	else
+		value = kwargs[name]
+	end
+
+	if value == nil then
+		error("KeyError: '" .. name .. "'", 3)
+	end
+
+	return formatValue(value, conversion, spec), automaticIndex
+end
+
+String.format = function(s, ...)
+	checkString(s, "s")
+
+	local args = table.pack(...)
+	local kwargs = {}
+	local result = {}
+	local automaticIndex = 1
+	local i = 1
+
+	while i <= #s do
+		local c = string.sub(s, i, i)
+
+		if c == "{" then
+			if string.sub(s, i + 1, i + 1) == "{" then
+				table.insert(result, "{")
+				i += 2
+				continue
+			end
+
+			local close = string.find(s, "}", i + 1, true)
+
+			if not close then
+				error("ValueError: expected '}' before end of string", 2)
+			end
+
+			local field = string.sub(s, i + 1, close - 1)
+			local value
+
+			value, automaticIndex = resolveField(
+				field,
+				args,
+				kwargs,
+				automaticIndex
+			)
+
+			table.insert(result, value)
+			i = close + 1
+
+		elseif c == "}" then
+			if string.sub(s, i + 1, i + 1) == "}" then
+				table.insert(result, "}")
+				i += 2
+			else
+				error("ValueError: single '}' encountered in format string", 2)
+			end
+		else
+			table.insert(result, c)
+			i += 1
+		end
+	end
+
+	return table.concat(result)
+end
+
+String.format_map = function(s, mapping)
+	checkString(s, "s")
+
+	assert(type(mapping) == "table",
+		"TypeError: format_map argument must be a mapping")
+
+	local result = {}
+	local i = 1
+
+	while i <= #s do
+		local c = string.sub(s, i, i)
+
+		if c == "{" then
+			if string.sub(s, i + 1, i + 1) == "{" then
+				table.insert(result, "{")
+				i += 2
+				continue
+			end
+
+			local close = string.find(s, "}", i + 1, true)
+
+			if not close then
+				error("ValueError: expected '}' before end of string", 2)
+			end
+
+			local field = string.sub(s, i + 1, close - 1)
+			local name = string.match(field, "^[^!:]+")
+			local value = mapping[name]
+
+			if value == nil then
+				error("KeyError: '" .. tostring(name) .. "'", 2)
+			end
+
+			local conversion = string.match(field, "!([rsa])")
+			local spec = string.match(field, ":(.*)$") or ""
+
+			if isNone(value) then
+				value = nil
+			end
+
+			table.insert(result, formatValue(value, conversion, spec))
+			i = close + 1
+
+		elseif c == "}" then
+			if string.sub(s, i + 1, i + 1) == "}" then
+				table.insert(result, "}")
+				i += 2
+			else
+				error("ValueError: single '}' encountered in format string", 2)
+			end
+		else
+			table.insert(result, c)
+			i += 1
+		end
+	end
+
+	return table.concat(result)
+end
+
+local function checkFill(fillchar)
+	if fillchar == nil then
+		return " "
+	end
+
+	assert(
+		type(fillchar) == "string" and utf8.len(fillchar) == 1,
+		"TypeError: fillchar must be a single character"
+	)
+
+	return fillchar
+end
+
+String.center = function(s, width, fillchar)
+	checkString(s, "s")
+	checkInteger(width, "width")
+	fillchar = checkFill(fillchar)
+
+	local length = charLength(s)
+
+	if width <= length then
+		return s
+	end
+
+	local total = width - length
+	local left = math.floor(total / 2)
+
+	return string.rep(fillchar, left)
+		.. s
+		.. string.rep(fillchar, total - left)
+end
+
+String.ljust = function(s, width, fillchar)
+	checkString(s, "s")
+	checkInteger(width, "width")
+	fillchar = checkFill(fillchar)
+
+	local length = charLength(s)
+
+	if width <= length then
+		return s
+	end
+
+	return s .. string.rep(fillchar, width - length)
+end
+
+String.rjust = function(s, width, fillchar)
+	checkString(s, "s")
+	checkInteger(width, "width")
+	fillchar = checkFill(fillchar)
+
+	local length = charLength(s)
+
+	if width <= length then
+		return s
+	end
+
+	return string.rep(fillchar, width - length) .. s
+end
+
+String.zfill = function(s, width)
+	checkString(s, "s")
+	checkInteger(width, "width")
+
+	local length = charLength(s)
+
+	if width <= length then
+		return s
+	end
+
+	local sign = ""
+	local body = s
+	local first = string.sub(s, 1, 1)
+
+	if first == "+" or first == "-" then
+		sign = first
+		body = string.sub(s, 2)
+	end
+
+	return sign .. string.rep("0", width - length) .. body
+end
+
+String.expandtabs = function(s, tabsize)
+	checkString(s, "s")
+
+	tabsize = if tabsize == nil then 8 else checkInteger(tabsize, "tabsize")
+
+	local result = {}
+	local column = 0
+
+	for _, c in ipairs(characters(s)) do
+		if c == "\t" then
+			local spaces = if tabsize <= 0 then 0 else tabsize - (column % tabsize)
+
+			table.insert(result, string.rep(" ", spaces))
+			column += spaces
+		elseif c == "\n" or c == "\r" then
+			table.insert(result, c)
+			column = 0
+		else
+			table.insert(result, c)
+			column += 1
+		end
+	end
+
+	return table.concat(result)
+end
+
+local function parseIntLiteral(s, base)
+	s = string.match(s, "^%s*(.-)%s*$")
+
+	local sign = ""
+	local first = string.sub(s, 1, 1)
+
+	if first == "+" or first == "-" then
+		sign = first
+		s = string.sub(s, 2)
+	end
+
+	if base == 0 then
+		local prefix = string.lower(string.sub(s, 1, 2))
+
+		if prefix == "0x" then
+			base = 16
+			s = string.sub(s, 3)
+		elseif prefix == "0o" then
+			base = 8
+			s = string.sub(s, 3)
+		elseif prefix == "0b" then
+			base = 2
+			s = string.sub(s, 3)
+		else
+			base = 10
+		end
+	end
+
+	local prefix = string.lower(string.sub(s, 1, 2))
+
+	if base == 16 and prefix == "0x" then
+		s = string.sub(s, 3)
+	elseif base == 8 and prefix == "0o" then
+		s = string.sub(s, 3)
+	elseif base == 2 and prefix == "0b" then
+		s = string.sub(s, 3)
+	end
+
+	if s == "" then
+		return nil
+	end
+
+	if string.sub(s, 1, 1) == "_" or string.sub(s, -1) == "_"
+		or string.find(s, "__", 1, true) then
+		return nil
+	end
+
+	s = string.gsub(s, "_", "")
+
+	for i = 1, #s do
+		local position = string.find(
+			LOWER_DIGITS,
+			string.lower(string.sub(s, i, i)),
+			1,
+			true
+		)
+
+		if not position or position > base then
+			return nil
+		end
+	end
+
+	local value = tonumber(s, base)
+
+	if not value then
+		return nil
+	end
+
+	return if sign == "-" then -value else value
+end
+
+local function convertInteger(s, base, name)
+	checkString(s, "s")
+
+	base = if base == nil then 10 else checkInteger(base, "base")
+
+	assert(
+		base == 0 or (base >= 2 and base <= 36),
+		"ValueError: base must be 0 or between 2 and 36"
+	)
+
+	local value = parseIntLiteral(s, base)
+
+	if value == nil then
+		error(
+			"ValueError: invalid literal for "
+				.. name
+				.. "() with base "
+				.. base
+				.. ": '"
+				.. s
+				.. "'",
+			2
+		)
+	end
+
+	return value
+end
+
+String.atoi = function(s, base)
+	return convertInteger(s, base, "int")
+end
+
+String.atol = function(s, base)
+	return convertInteger(s, base, "int")
+end
+
+String.atof = function(s)
+	checkString(s, "s")
+
+	local t = string.match(s, "^%s*(.-)%s*$")
+	local lowered = string.lower(t)
+
+	if lowered == "inf" or lowered == "+inf"
+		or lowered == "infinity" or lowered == "+infinity" then
+		return math.huge
+	elseif lowered == "-inf" or lowered == "-infinity" then
+		return -math.huge
+	elseif lowered == "nan" or lowered == "+nan" or lowered == "-nan" then
+		return 0 / 0
+	end
+
+	local value = tonumber(t)
+
+	if value == nil then
+		error("ValueError: could not convert string to float: '" .. s .. "'", 2)
+	end
+
+	return value
+end
+
+return String

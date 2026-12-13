@@ -1,0 +1,1302 @@
+-- Parser: token list -> AST. Hand-written recursive descent with Python's operator precedence.
+local AST = require(script.Parent.AST)
+local Lexer = require(script.Parent.Lexer)
+
+local MAX_DEPTH = 120
+
+local AUGMENTED = {
+	["+="] = "+", ["-="] = "-", ["*="] = "*", ["/="] = "/",
+	["//="] = "//", ["%="] = "%", ["**="] = "**",
+	["&="] = "&", ["|="] = "|", ["^="] = "^", ["<<="] = "<<", [">>="] = ">>", ["@="] = "@",
+}
+
+local Parser = {}
+Parser.__index = Parser
+
+local function newParser(tokens)
+	return setmetatable({ tokens = tokens, index = 1, depth = 0 }, Parser)
+end
+
+---------------------------------------------------------------- token helpers
+
+function Parser:peek(offset)
+	return self.tokens[math.min(self.index + (offset or 0), #self.tokens)]
+end
+
+function Parser:next()
+	local token = self:peek()
+	self.index += 1
+	return token
+end
+
+function Parser:check(kind, value, offset)
+	local token = self:peek(offset)
+	return token.type == kind and (value == nil or token.value == value)
+end
+
+function Parser:isOp(value, offset)
+	return self:check("OP", value, offset)
+end
+
+function Parser:isKeyword(value, offset)
+	return self:check("KEYWORD", value, offset)
+end
+
+function Parser:accept(kind, value)
+	if self:check(kind, value) then
+		return self:next()
+	end
+	return nil
+end
+
+local function describe(token)
+	if token.type == "NEWLINE" then
+		return "end of line"
+	elseif token.type == "EOF" then
+		return "end of file"
+	elseif token.type == "INDENT" then
+		return "indentation"
+	elseif token.type == "DEDENT" then
+		return "end of block"
+	elseif token.type == "STRING" or token.type == "FSTRING" then
+		return "string"
+	end
+	return "'" .. token.value .. "'"
+end
+
+function Parser:fail(message, token, errorType)
+	token = token or self:peek()
+	AST.fail(errorType or "SyntaxError", message, token.line, token.col)
+end
+
+function Parser:expect(kind, value, what)
+	if self:check(kind, value) then
+		return self:next()
+	end
+	local expected = what or (value and ("'" .. value .. "'")) or string.lower(kind)
+	self:fail("expected " .. expected .. " but found " .. describe(self:peek()))
+end
+
+function Parser:expectName(what)
+	return self:expect("NAME", nil, what or "a name").value
+end
+
+---------------------------------------------------------------- statements
+
+function Parser:parseModule()
+	local first = self:peek()
+	local body = {}
+	while not self:check("EOF") do
+		if self:check("INDENT") then
+			self:fail("unexpected indent", nil, "IndentationError")
+		end
+		self:parseStatement(body)
+	end
+	return AST.node("Module", first, { body = body })
+end
+
+function Parser:parseStatement(into)
+	local token = self:peek()
+	if token.type == "KEYWORD" then
+		local word = token.value
+		if word == "if" then
+			table.insert(into, self:parseIf())
+			return
+		elseif word == "while" then
+			table.insert(into, self:parseWhile())
+			return
+		elseif word == "for" then
+			table.insert(into, self:parseFor())
+			return
+		elseif word == "def" then
+			table.insert(into, self:parseDef())
+			return
+		elseif word == "async" then
+			table.insert(into, self:parseAsync())
+			return
+		elseif word == "class" then
+			table.insert(into, self:parseClass())
+			return
+		elseif word == "try" then
+			table.insert(into, self:parseTry())
+			return
+		elseif word == "with" then
+			table.insert(into, self:parseWith())
+			return
+		elseif word == "elif" or word == "else" or word == "except" or word == "finally" then
+			self:fail("'" .. word .. "' without a matching block (check its indentation)")
+		end
+	elseif self:isOp("@") then
+		table.insert(into, self:parseDecorated())
+		return
+	end
+	self:parseSimpleLine(into)
+end
+
+-- One or more ';'-separated simple statements ending at NEWLINE.
+function Parser:parseSimpleLine(into)
+	repeat
+		table.insert(into, self:parseSimple())
+		if not self:accept("OP", ";") then
+			break
+		end
+	until self:check("NEWLINE") or self:check("EOF")
+	if not self:check("EOF") and not self:check("DEDENT") then
+		if not self:accept("NEWLINE") then
+			self:fail("invalid syntax: unexpected " .. describe(self:peek()))
+		end
+	end
+end
+
+function Parser:parseBlock(owner)
+	if not self:isOp(":") then
+		self:fail("expected ':' after " .. owner .. " but found " .. describe(self:peek()))
+	end
+	self:next()
+	self.depth += 1
+	if self.depth > MAX_DEPTH then
+		self:fail("blocks are nested too deeply")
+	end
+	local body = {}
+	if self:accept("NEWLINE") then
+		if not self:check("INDENT") then
+			self:fail("expected an indented block after " .. owner, nil, "IndentationError")
+		end
+		self:next()
+		while not self:accept("DEDENT") and not self:check("EOF") do
+			if self:check("INDENT") then
+				self:fail("unexpected indent", nil, "IndentationError")
+			end
+			self:parseStatement(body)
+		end
+	else
+		if self:check("EOF") then
+			self:fail("expected an indented block after " .. owner, nil, "IndentationError")
+		end
+		self:parseSimpleLine(body)
+	end
+	self.depth -= 1
+	return body
+end
+
+function Parser:parseIf()
+	local start = self:next()
+	local branches = {}
+	local test = self:parseExpression()
+	table.insert(branches, { test = test, body = self:parseBlock("'if' condition"), line = start.line })
+	local orelse, elseLine = nil, nil
+	while self:isKeyword("elif") do
+		local token = self:next()
+		local condition = self:parseExpression()
+		table.insert(branches, { test = condition, body = self:parseBlock("'elif' condition"), line = token.line })
+	end
+	if self:isKeyword("else") then
+		elseLine = self:next().line
+		orelse = self:parseBlock("'else'")
+	end
+	return AST.node("If", start, { branches = branches, orelse = orelse, elseLine = elseLine })
+end
+
+function Parser:parseWhile()
+	local start = self:next()
+	local test = self:parseExpression()
+	local body = self:parseBlock("'while' condition")
+	if self:isKeyword("else") then
+		self:fail("'else' on loops is not supported")
+	end
+	return AST.node("While", start, { test = test, body = body })
+end
+
+-- A comma-separated list of loop variables, optionally parenthesised.
+function Parser:parseLoopTargets()
+	local parenthesised = self:accept("OP", "(")
+	local targets = {}
+	repeat
+		local token = self:expect("NAME", nil, "a loop variable name")
+		table.insert(targets, AST.node("Name", token, { id = token.value }))
+	until not self:accept("OP", ",") or self:isKeyword("in") or self:isOp(")")
+	if parenthesised then
+		self:expect("OP", ")")
+	end
+	return targets
+end
+
+function Parser:parseFor()
+	local start = self:next()
+	local targets = self:parseLoopTargets()
+	self:expect("KEYWORD", "in")
+	local iterable = self:parseExpressionList()
+	local body = self:parseBlock("'for' header")
+	if self:isKeyword("else") then
+		self:fail("'else' on loops is not supported")
+	end
+	return AST.node("For", start, { targets = targets, iter = iterable, body = body })
+end
+
+-- Parameter list shared by def and lambda. `closer` is ")" or ":".
+
+function Parser:parseParams(closer)
+	local params, vararg, kwarg, seen = {}, nil, nil, {}
+	local sawDefault = false
+	local keywordOnly = false
+
+	while not self:isOp(closer) do
+		if self:isOp("**") then
+			self:next()
+
+			local token = self:expect("NAME", nil, "a keyword parameter name")
+
+			if seen[token.value] then
+				self:fail("duplicate parameter '" .. token.value .. "'", token)
+			end
+
+			seen[token.value] = true
+			kwarg = AST.node("Param", token, { id = token.value })
+			if closer == ")" and self:accept("OP", ":") then
+				kwarg.annotation = self:parseExpression()
+			end
+
+			if self:accept("OP", ",") and not self:isOp(closer) then
+				self:fail("'**" .. token.value .. "' must be the last parameter")
+			end
+
+			break
+		end
+
+		local star = self:accept("OP", "*")
+
+		-- A standalone * separates positional and keyword-only parameters.
+		if star and self:accept("OP", ",") then
+			if self:isOp(closer) then
+				self:fail("expected a keyword-only parameter")
+			end
+
+			keywordOnly = true
+			continue
+		end
+
+		local token = self:expect("NAME", nil, "a parameter name")
+
+		if seen[token.value] then
+			self:fail("duplicate parameter '" .. token.value .. "'", token)
+		end
+
+		seen[token.value] = true
+
+		local param = AST.node("Param", token, {
+			id = token.value,
+			keywordOnly = keywordOnly,
+		})
+		
+		if closer == ")" and self:accept("OP", ":") then
+			param.annotation = self:parseExpression()
+		end
+
+		if star then
+			vararg = param
+
+			-- Anything after *args can only be passed by keyword.
+			if not self:accept("OP", ",") then
+				break
+			end
+			keywordOnly = true
+		else
+			if self:accept("OP", "=") then
+				if not keywordOnly then
+					sawDefault = true
+				end
+				param.default = self:parseExpression()
+			elseif sawDefault and not keywordOnly then
+				self:fail("a parameter without a default cannot follow one with a default", token)
+			end
+
+			table.insert(params, param)
+
+			if not self:accept("OP", ",") then
+				break
+			end
+		end
+	end
+
+	return params, vararg, kwarg
+end
+
+function Parser:parseDecorated()
+	local decorators = {}
+
+	while self:isOp("@") do
+		self:next()
+
+		table.insert(decorators, self:parseExpression())
+
+		self:expect("NEWLINE", nil, "a newline after decorator")
+	end
+
+	local definition
+
+	if self:isKeyword("def") then
+		definition = self:parseDef()
+	elseif self:isKeyword("async") and self:isKeyword("def", 1) then
+		definition = self:parseAsync()
+	elseif self:isKeyword("class") then
+		definition = self:parseClass()
+	else
+		self:fail("expected 'def' or 'class' after decorators")
+	end
+
+	definition.decorators = decorators
+
+	return definition
+end
+
+-- `async def`, plus `async for` / `async with` inside an async function.
+function Parser:parseAsync()
+	local token = self:next()
+	if self:isKeyword("def") then
+		return self:parseDef(true)
+	end
+	local node
+	if self:isKeyword("for") or self:isKeyword("with") then
+		if not self.inAsync then
+			self:fail("'async " .. self:peek().value .. "' outside async function", token)
+		end
+		node = if self:isKeyword("for") then self:parseFor() else self:parseWith()
+	else
+		self:fail("expected 'def', 'for' or 'with' after 'async'")
+	end
+	node.isAsync = true
+	return node
+end
+
+function Parser:parseDef(isAsync)
+	local start = self:next()
+	local name = self:expectName("a function name")
+
+	self:expect("OP", "(")
+
+	local params, vararg, kwarg = self:parseParams(")")
+
+	self:expect("OP", ")")
+
+	local returns = nil
+
+	if self:accept("OP", "->") then
+		returns = self:parseExpression()
+	end
+
+	local outerAsync = self.inAsync
+	self.inAsync = isAsync == true
+	local body = self:parseBlock("function definition")
+	self.inAsync = outerAsync
+
+	return AST.node("FunctionDef", start, {
+		isAsync = isAsync == true,
+		name = name,
+		params = params,
+		vararg = vararg,
+		kwarg = kwarg,
+		returns = returns,
+		body = body
+	})
+end
+
+function Parser:parseClass()
+	local start = self:next()
+	local name = self:expectName("a class name")
+	local base = nil
+	local keywords = {}
+	if self:accept("OP", "(") then
+		while not self:isOp(")") do
+			if self:check("NAME") and self:isOp("=", 1) then
+				local keyword = self:next()
+				self:next()
+				table.insert(keywords, { name = keyword.value, value = self:parseExpression() })
+			elseif base then
+				self:fail("multiple inheritance is not supported")
+			else
+				base = self:parseExpression()
+			end
+			if not self:accept("OP", ",") then
+				break
+			end
+		end
+		self:expect("OP", ")")
+	end
+	local outerAsync = self.inAsync
+	self.inAsync = false
+	local body = self:parseBlock("class definition")
+	self.inAsync = outerAsync
+	return AST.node("ClassDef", start, { name = name, base = base, keywords = keywords, body = body })
+end
+
+function Parser:parseTry()
+	local start = self:next()
+	local body = self:parseBlock("'try'")
+	local handlers, orelse, finalbody, finallyLine = {}, nil, nil, nil
+	while self:isKeyword("except") do
+		local token = self:next()
+		if #handlers > 0 and handlers[#handlers].types == nil then
+			self:fail("default 'except:' must be last", token)
+		end
+		local types, name = nil, nil
+		if not self:isOp(":") then
+			-- A class, or a parenthesised tuple of classes: except (A, B) as e:
+			types = self:parseExpression()
+			if self:accept("KEYWORD", "as") then
+				local nameToken = self:expect("NAME", nil, "a name after 'as'")
+				name = AST.node("Name", nameToken, { id = nameToken.value })
+			elseif self:isOp(",") then
+				self:fail("multiple exception types must be parenthesized: except (A, B):")
+			end
+		end
+		table.insert(handlers, { types = types, name = name, body = self:parseBlock("'except'"), line = token.line })
+	end
+	if self:isKeyword("else") then
+		if #handlers == 0 then
+			self:fail("'else' on a try statement needs an 'except' block")
+		end
+		self:next()
+		orelse = self:parseBlock("'else'")
+	end
+	if self:isKeyword("finally") then
+		finallyLine = self:next().line
+		finalbody = self:parseBlock("'finally'")
+	end
+	if #handlers == 0 and not finalbody then
+		self:fail("expected 'except' or 'finally' after 'try' block")
+	end
+	return AST.node("Try", start, {
+		body = body, handlers = handlers, orelse = orelse, finalbody = finalbody, finallyLine = finallyLine,
+	})
+end
+
+-- with a as x, b as y: body   (a parenthesised list of items is not supported)
+function Parser:parseWith()
+	local start = self:next()
+	local items = {}
+	repeat
+		local context = self:parseExpression()
+		local target = nil
+		if self:accept("KEYWORD", "as") then
+			local token = self:peek()
+			target = self:parseExpression()
+			self:checkTarget(target, token)
+		end
+		table.insert(items, { context = context, target = target })
+	until not self:accept("OP", ",")
+	return AST.node("With", start, { items = items, body = self:parseBlock("'with' statement") })
+end
+
+function Parser:atStatementEnd()
+	return self:check("NEWLINE") or self:check("EOF") or self:check("DEDENT") or self:isOp(";")
+end
+
+function Parser:parseDottedName()
+	local parts = { self:expectName("a module name") }
+	while self:accept("OP", ".") do
+		table.insert(parts, self:expectName())
+	end
+	return table.concat(parts, ".")
+end
+
+-- Imports are fully parsed so a resolver can be added to the generator later.
+function Parser:parseImport()
+	local start = self:next()
+	if start.value == "import" then
+		local names = {}
+		repeat
+			local module = self:parseDottedName()
+			local alias = self:accept("KEYWORD", "as") and self:expectName() or nil
+			table.insert(names, { module = module, alias = alias })
+		until not self:accept("OP", ",")
+		return AST.node("Import", start, { names = names })
+	end
+	local module = self:parseDottedName()
+	self:expect("KEYWORD", "import")
+	local names = {}
+	if self:accept("OP", "*") then
+		table.insert(names, { name = "*" })
+	else
+		local parenthesised = self:accept("OP", "(")
+		repeat
+			if parenthesised and self:isOp(")") then
+				break
+			end
+			local name = self:expectName()
+			local alias = self:accept("KEYWORD", "as") and self:expectName() or nil
+			table.insert(names, { name = name, alias = alias })
+		until not self:accept("OP", ",")
+		if parenthesised then
+			self:expect("OP", ")")
+		end
+	end
+	return AST.node("ImportFrom", start, { module = module, names = names })
+end
+
+function Parser:checkTarget(node, token, augmented)
+	if node.kind == "Name" or node.kind == "Attribute" or node.kind == "Index" then
+		return
+	end
+	if node.kind == "Slice" and not augmented then
+		return
+	end
+	if node.kind == "Tuple" or node.kind == "List" then
+		if augmented then
+			self:fail("augmented assignment needs a single target", token)
+		end
+		if #node.elements == 0 then
+			self:fail("cannot assign to an empty list", token)
+		end
+		local starred = false
+		for _, element in node.elements do
+			if element.kind == "Starred" then
+				if starred then
+					self:fail("multiple starred expressions in assignment", token)
+				end
+				starred = true
+				self:checkTarget(element.value, token)
+			else
+				self:checkTarget(element, token)
+			end
+		end
+		return
+	end
+	local names = { Call = "a function call", MethodCall = "a method call", Constant = "a constant",
+		Number = "a number", String = "a string", Slice = "a slice" }
+	self:fail("cannot assign to " .. (names[node.kind] or "this expression"), token)
+end
+
+function Parser:parseSimple()
+	local token = self:peek()
+	if token.type == "KEYWORD" then
+		local word = token.value
+		if word == "pass" or word == "break" or word == "continue" then
+			self:next()
+			return AST.node(word == "pass" and "Pass" or word == "break" and "Break" or "Continue", token)
+		elseif word == "yield" then
+			return self:parseYield()
+		elseif word == "return" then
+			self:next()
+			local value = nil
+			if not self:atStatementEnd() then
+				value = self:parseExpressionList()
+			end
+			return AST.node("Return", token, { value = value })
+		elseif word == "global" or word == "nonlocal" then
+			self:next()
+			local names = {}
+			repeat
+				table.insert(names, self:expectName())
+			until not self:accept("OP", ",")
+			return AST.node(word == "global" and "Global" or "Nonlocal", token, { names = names })
+		elseif word == "del" then
+			self:next()
+			local targets = {}
+			repeat
+				local target = self:parseExpression()
+				if target.kind ~= "Name" and target.kind ~= "Attribute" and target.kind ~= "Index" and target.kind ~= "Slice" then
+					self:fail("'del' only supports names, attributes and single items", token)
+				end
+				table.insert(targets, target)
+			until not self:accept("OP", ",")
+			return AST.node("Del", token, { targets = targets })
+		elseif word == "assert" then
+			self:next()
+			local test = self:parseExpression()
+			local message = self:accept("OP", ",") and self:parseExpression() or nil
+			return AST.node("Assert", token, { test = test, message = message })
+		elseif word == "raise" then
+			self:next()
+			local value, cause = nil, nil
+			if not self:atStatementEnd() then
+				value = self:parseExpression()
+				if self:accept("KEYWORD", "from") then
+					cause = self:parseExpression()
+				end
+			end
+			return AST.node("Raise", token, { value = value, cause = cause })
+		elseif word == "import" or word == "from" then
+			return self:parseImport()
+		end
+	end
+
+	local expression = self:parseExpressionList()
+
+	if self:check("OP") and AUGMENTED[self:peek().value] then
+		local operator = self:next()
+		self:checkTarget(expression, token, true)
+		return AST.node("AugAssign", token, {
+			target = expression, op = AUGMENTED[operator.value], value = self:parseValue(),
+		})
+	end
+
+	if self:isOp("=") then
+		local targets = {}
+		local value = expression
+		while self:accept("OP", "=") do
+			self:checkTarget(value, token)
+			table.insert(targets, value)
+			value = self:parseValue()
+		end
+		return AST.node("Assign", token, { targets = targets, value = value })
+	end
+
+	if self:accept("OP", ":") then
+		if expression.kind ~= "Name" then
+			self:fail("annotated assignments currently require a variable name", token)
+		end
+
+		local annotation = self:parseExpression()
+		local value = nil
+
+		if self:accept("OP", "=") then
+			value = self:parseValue()
+		end
+
+		return AST.node("AnnAssign", token, {
+			target = expression,
+			annotation = annotation,
+			value = value,
+		})
+	elseif self:isOp(":=") then
+		self:fail("':=' is not supported")
+	end
+	return AST.node("ExprStatement", token, { value = expression })
+end
+
+---------------------------------------------------------------- expressions
+
+-- `yield`, `yield value` or `yield from iterable`, as a statement or a value.
+function Parser:parseYield()
+	local token = self:next()
+	if self:accept("KEYWORD", "from") then
+		if self.inAsync then
+			self:fail("'yield from' inside async function", token)
+		end
+		return AST.node("YieldFrom", token, { value = self:parseExpression() })
+	end
+	local value = nil
+	if not (self:atStatementEnd() or self:isOp(")")) then
+		value = self:parseExpressionList()
+	end
+	return AST.node("Yield", token, { value = value })
+end
+
+-- The right-hand side of an assignment may also be a yield.
+function Parser:parseValue()
+	if self:isKeyword("yield") then
+		return self:parseYield()
+	end
+	return self:parseExpressionList()
+end
+
+-- `a, b, c` becomes a Tuple; a single expression is returned unchanged.
+function Parser:parseExpressionList()
+	local token = self:peek()
+	local first = self:parseStarOrExpression()
+	if not self:isOp(",") then
+		if first.kind == "Starred" then
+			self:fail("'*' unpacking is not supported here", token)
+		end
+		return first
+	end
+	local elements = { first }
+	while self:accept("OP", ",") do
+		if self:atStatementEnd() or self:isOp("=") or self:isOp(":") or self:isOp(")") then
+			break
+		end
+		table.insert(elements, self:parseStarOrExpression())
+	end
+	return AST.node("Tuple", token, { elements = elements })
+end
+
+function Parser:parseStarOrExpression()
+	local token = self:peek()
+	if self:accept("OP", "*") then
+		return AST.node("Starred", token, { value = self:parseExpression() })
+	end
+	return self:parseExpression()
+end
+
+function Parser:parseExpression()
+	self.depth += 1
+	if self.depth > MAX_DEPTH then
+		self:fail("expression is nested too deeply")
+	end
+	local result
+	local token = self:peek()
+	if self:isKeyword("lambda") then
+		self:next()
+		local params, vararg, kwarg = self:parseParams(":")
+		self:expect("OP", ":")
+		local outerAsync = self.inAsync
+		self.inAsync = false
+		result = AST.node("Lambda", token, {
+			params = params,
+			vararg = vararg,
+			kwarg = kwarg,
+			body = self:parseExpression()
+		})
+		self.inAsync = outerAsync
+	else
+		result = self:parseOr()
+		if self:isKeyword("if") then
+			self:next()
+			local test = self:parseOr()
+			self:expect("KEYWORD", "else", "'else' in conditional expression")
+			result = AST.node("IfExpression", token, { test = test, body = result, orelse = self:parseExpression() })
+		end
+	end
+	self.depth -= 1
+	return result
+end
+
+function Parser:parseOr()
+	local left = self:parseAnd()
+	while self:isKeyword("or") do
+		local token = self:next()
+		left = AST.node("BoolOp", token, { op = "or", left = left, right = self:parseAnd() })
+	end
+	return left
+end
+
+function Parser:parseAnd()
+	local left = self:parseNot()
+	while self:isKeyword("and") do
+		local token = self:next()
+		left = AST.node("BoolOp", token, { op = "and", left = left, right = self:parseNot() })
+	end
+	return left
+end
+
+function Parser:parseNot()
+	if self:isKeyword("not") then
+		local token = self:next()
+		return AST.node("Not", token, { operand = self:parseNot() })
+	end
+	return self:parseComparison()
+end
+
+local COMPARISONS = { ["=="] = true, ["!="] = true, ["<"] = true, [">"] = true, ["<="] = true, [">="] = true }
+
+function Parser:parseComparisonOperator()
+	local token = self:peek()
+	if token.type == "OP" and COMPARISONS[token.value] then
+		self:next()
+		return token.value
+	elseif self:isKeyword("in") then
+		self:next()
+		return "in"
+	elseif self:isKeyword("not") and self:isKeyword("in", 1) then
+		self:next()
+		self:next()
+		return "not in"
+	elseif self:isKeyword("is") then
+		self:next()
+		return self:accept("KEYWORD", "not") and "is not" or "is"
+	end
+	return nil
+end
+
+function Parser:parseComparison()
+	local token = self:peek()
+	local first = self:parseBitOr()
+	local operators, operands = {}, { first }
+	while true do
+		local operator = self:parseComparisonOperator()
+		if not operator then
+			break
+		end
+		table.insert(operators, operator)
+		table.insert(operands, self:parseBitOr())
+	end
+	if #operators == 0 then
+		return first
+	end
+	return AST.node("Compare", token, { ops = operators, operands = operands })
+end
+
+-- Loosest first, as in Python: |  ^  &  then << >>, all tighter than comparisons.
+local BITWISE_LEVELS = { { ["|"] = true }, { ["^"] = true }, { ["&"] = true }, { ["<<"] = true, [">>"] = true } }
+
+function Parser:parseBitOr(level)
+	level = level or 1
+	local operators = BITWISE_LEVELS[level]
+	if not operators then
+		return self:parseArithmetic()
+	end
+	local left = self:parseBitOr(level + 1)
+	while self:check("OP") and operators[self:peek().value] do
+		local token = self:next()
+		left = AST.node("BinOp", token, { op = token.value, left = left, right = self:parseBitOr(level + 1) })
+	end
+	return left
+end
+
+function Parser:parseArithmetic()
+	local left = self:parseTerm()
+	while self:isOp("+") or self:isOp("-") do
+		local token = self:next()
+		left = AST.node("BinOp", token, { op = token.value, left = left, right = self:parseTerm() })
+	end
+	return left
+end
+
+function Parser:parseTerm()
+	local left = self:parseUnary()
+	while self:isOp("*") or self:isOp("/") or self:isOp("//") or self:isOp("%") or self:isOp("@") do
+		local token = self:next()
+		left = AST.node("BinOp", token, { op = token.value, left = left, right = self:parseUnary() })
+	end
+	return left
+end
+
+function Parser:parseUnary()
+	if self:isOp("-") or self:isOp("+") or self:isOp("~") then
+		local token = self:next()
+
+		self.depth += 1
+		if self.depth > MAX_DEPTH then
+			self:fail("expression is nested too deeply")
+		end
+
+		local operand = self:parseUnary()
+		self.depth -= 1
+
+		if token.value == "+" then
+			return AST.node("Positive", token, { operand = operand })
+		elseif token.value == "~" then
+			return AST.node("Invert", token, { operand = operand })
+		end
+
+		return AST.node("Negate", token, { operand = operand })
+	end
+
+	return self:parsePower()
+end
+
+function Parser:atComprehension()
+	return self:isKeyword("for") or (self:isKeyword("async") and self:isKeyword("for", 1))
+end
+
+-- Consumes `for` or `async for`; returns true for the latter.
+function Parser:nextComprehension()
+	local isAsync = self:isKeyword("async")
+	if isAsync then
+		if not self.inAsync then
+			self:fail("asynchronous comprehension outside of an asynchronous function")
+		end
+		self:next()
+	end
+	self:next()
+	return isAsync
+end
+
+function Parser:parseGeneratorTail(token, element)
+	local isAsync = self:nextComprehension()
+	local targets = self:parseLoopTargets()
+	self:expect("KEYWORD", "in")
+	local iterable = self:parseOr()
+	local filters = {}
+	while self:accept("KEYWORD", "if") do
+		table.insert(filters, self:parseOr())
+	end
+	return AST.node("GeneratorExp", token, {
+		isAsync = isAsync, element = element, targets = targets, iter = iterable, filters = filters,
+	})
+end
+
+function Parser:parsePower()
+	local base
+	if self:isKeyword("await") then
+		-- `await x ** 2` is `(await x) ** 2`
+		local token = self:next()
+		if not self.inAsync then
+			self:fail("'await' outside async function", token)
+		end
+		base = AST.node("Await", token, { value = self:parsePrimary() })
+	else
+		base = self:parsePrimary()
+	end
+	if self:isOp("**") then
+		local token = self:next()
+		return AST.node("BinOp", token, { op = "**", left = base, right = self:parseUnary() })
+	end
+	return base
+end
+
+function Parser:parseArguments()
+	self:expect("OP", "(")
+
+	return (function()
+		local args = {}
+		local keywords = {}
+		local doubleStarred = {}
+		local seenKeywords = {}
+
+		while not self:isOp(")") do
+			if self:accept("OP", "**") then
+				table.insert(doubleStarred, self:parseExpression())
+
+			elseif self:check("NAME") and self:isOp("=", 1) then
+				local name = self:next()
+				self:next()
+
+				if seenKeywords[name.value] then
+					self:fail("duplicate keyword argument '" .. name.value .. "'", name)
+				end
+
+				seenKeywords[name.value] = true
+
+				table.insert(keywords, {
+					name = name.value,
+					value = self:parseExpression(),
+				})
+
+			elseif self:isOp("*") then
+				table.insert(args, self:parseStarOrExpression())
+
+			else
+				if #keywords > 0 or #doubleStarred > 0 then
+					self:fail("positional argument follows keyword argument")
+				end
+
+				local first = self:peek()
+				table.insert(args, self:parseExpression())
+
+				-- sum(x for x in y): a generator expression may be the only argument without brackets
+				if self:atComprehension() then
+					if #args > 1 then
+						self:fail("generator expression must be parenthesized")
+					end
+					args[1] = self:parseGeneratorTail(first, args[1])
+					if not self:isOp(")") then
+						self:fail("generator expression must be parenthesized")
+					end
+				end
+			end
+
+			if not self:accept("OP", ",") then
+				break
+			end
+		end
+
+		self:expect("OP", ")")
+
+		return {
+			args = args,
+			keywords = keywords,
+			doubleStarred = doubleStarred,
+		}
+	end)()
+end
+
+function Parser:parseSubscript(object, token)
+	return (function()
+		local function bound()
+			if self:isOp(":") or self:isOp("]") then
+				return nil
+			end
+			return self:parseExpression()
+		end
+		local start = bound()
+		if not self:accept("OP", ":") then
+			if not start then
+				self:fail("expected an index inside '[]'")
+			end
+			if self:isOp(",") then
+				self:fail("multiple indices (a[i, j]) are not supported")
+			end
+			self:expect("OP", "]")
+			return AST.node("Index", token, { object = object, index = start })
+		end
+		local stop = bound()
+		local step = nil
+		if self:accept("OP", ":") then
+			step = bound()
+		end
+		self:expect("OP", "]")
+		return AST.node("Slice", token, { object = object, start = start, stop = stop, step = step })
+	end)()
+end
+
+function Parser:parsePrimary()
+	local node = self:parseAtom()
+	local chain = 0
+	while true do
+		local token = self:peek()
+		if self:isOp("(") then
+			local arguments = self:parseArguments()
+			node = AST.node("Call", token, {
+				func = node,
+				args = arguments.args,
+				keywords = arguments.keywords,
+				doubleStarred = arguments.doubleStarred,
+			})
+		elseif self:isOp("[") then
+			self:next()
+			node = self:parseSubscript(node, token)
+		elseif self:isOp(".") then
+			self:next()
+			local name = self:peek()
+			if name.type ~= "NAME" and name.type ~= "KEYWORD" then
+				self:fail("expected a property name after '.'")
+			end
+			self:next()
+			node = AST.node("Attribute", token, { object = node, name = name.value })
+		else
+			return node
+		end
+		chain += 1
+		if chain > 200 then
+			self:fail("expression chain is too long")
+		end
+	end
+end
+
+function Parser:parseStrings()
+	local first = self:peek()
+	local parts, formatted = {}, false
+	while self:check("STRING") or self:check("FSTRING") do
+		local token = self:next()
+		if token.type == "STRING" then
+			table.insert(parts, { kind = "text", value = token.value })
+		else
+			formatted = true
+			for _, part in token.value do
+				if part.kind == "text" then
+					table.insert(parts, part)
+				else
+					local tokens = Lexer.tokenize(part.source, { line = part.line, col = part.col, expression = true })
+					local sub = newParser(tokens)
+					sub.depth = self.depth
+					sub.context = self.context
+					sub.inAsync = self.inAsync
+					local expression = sub:parseExpressionList()
+					if not sub:check("EOF") then
+						sub:fail("invalid expression in f-string")
+					end
+					table.insert(parts, { kind = "field", expression = expression, spec = part.spec, line = part.line, col = part.col })
+				end
+			end
+		end
+	end
+	if formatted then
+		return AST.node("FString", first, { parts = parts })
+	end
+	local values = {}
+	for _, part in parts do
+		table.insert(values, part.value)
+	end
+	return AST.node("String", first, { value = table.concat(values) })
+end
+
+function Parser:parseAtom()
+	local token = self:peek()
+	if token.type == "NAME" then
+		self:next()
+		return AST.node("Name", token, { id = token.value })
+	elseif token.type == "NUMBER" then
+		self:next()
+		return AST.node("Number", token, { raw = token.value })
+	elseif token.type == "STRING" or token.type == "FSTRING" then
+		return self:parseStrings()
+	elseif token.type == "KEYWORD" then
+		if token.value == "True" or token.value == "False" or token.value == "None" then
+			self:next()
+			return AST.node("Constant", token, { value = token.value })
+		end
+	elseif self:accept("OP", "(") then
+		return (function()
+			if self:accept("OP", ")") then
+				return AST.node("Tuple", token, { elements = {} })
+			end
+			if self:isKeyword("yield") then
+				local yielded = self:parseYield()
+				self:expect("OP", ")")
+				return yielded
+			end
+			local inner = self:parseExpressionList()
+
+			if self:atComprehension() then
+				local isAsync = self:nextComprehension()
+
+				local targets = self:parseLoopTargets()
+
+				self:expect("KEYWORD", "in")
+				local iterable = self:parseOr()
+
+				local filters = {}
+				while self:accept("KEYWORD", "if") do
+					table.insert(filters, self:parseOr())
+				end
+
+				self:expect("OP", ")")
+
+				return AST.node("GeneratorExp", token, { isAsync = isAsync,
+					element = inner,
+					targets = targets,
+					iter = iterable,
+					filters = filters,
+				})
+			end
+
+			self:expect("OP", ")")
+			return inner
+		end)()
+	elseif self:accept("OP", "[") then
+		return (function()
+			if self:accept("OP", "]") then
+				return AST.node("List", token, { elements = {} })
+			end
+
+			local element = self:parseStarOrExpression()
+
+			if self:atComprehension() then
+				local isAsync = self:nextComprehension()
+
+				local targets = self:parseLoopTargets()
+
+				self:expect("KEYWORD", "in")
+				local iterable = self:parseOr()
+
+				local filters = {}
+				while self:accept("KEYWORD", "if") do
+					table.insert(filters, self:parseOr())
+				end
+
+				self:expect("OP", "]")
+
+				return AST.node("ListComp", token, { isAsync = isAsync,
+					element = element,
+					targets = targets,
+					iter = iterable,
+					filters = filters,
+				})
+			end
+
+			local elements = { element }
+
+			while self:accept("OP", ",") do
+				if self:isOp("]") then
+					break
+				end
+				table.insert(elements, self:parseStarOrExpression())
+			end
+
+			self:expect("OP", "]", "',' or ']'")
+			return AST.node("List", token, { elements = elements })
+		end)()
+
+	elseif self:accept("OP", "{") then
+		return (function()
+			-- Empty braces represent a dictionary.
+			if self:accept("OP", "}") then
+				return AST.node("Dict", token, { pairs = {} })
+			end
+
+			local pairs_, elements = {}, {}
+
+			if self:accept("OP", "**") then
+				table.insert(pairs_, { spread = self:parseExpression() })
+			else
+				local first = self:parseStarOrExpression()
+
+				if first.kind ~= "Starred" and self:accept("OP", ":") then
+					local value = self:parseOr()
+
+					if self:atComprehension() then
+						local isAsync = self:nextComprehension()
+
+						local targets = self:parseLoopTargets()
+
+						self:expect("KEYWORD", "in")
+						local iterable = self:parseOr()
+
+						local filters = {}
+						while self:accept("KEYWORD", "if") do
+							table.insert(filters, self:parseOr())
+						end
+
+						self:expect("OP", "}")
+
+						return AST.node("DictComp", token, { isAsync = isAsync,
+							key = first,
+							value = value,
+							targets = targets,
+							iter = iterable,
+							filters = filters,
+						})
+					end
+
+					table.insert(pairs_, { key = first, value = value })
+				else
+					if self:atComprehension() then
+						local isAsync = self:nextComprehension()
+
+						local targets = self:parseLoopTargets()
+
+						self:expect("KEYWORD", "in")
+						local iterable = self:parseOr()
+
+						local filters = {}
+						while self:accept("KEYWORD", "if") do
+							table.insert(filters, self:parseOr())
+						end
+
+						self:expect("OP", "}")
+
+						return AST.node("SetComp", token, { isAsync = isAsync,
+							element = first,
+							targets = targets,
+							iter = iterable,
+							filters = filters,
+						})
+					end
+
+					table.insert(elements, first)
+				end
+			end
+
+			while self:accept("OP", ",") do
+				if self:isOp("}") then
+					break
+				end
+
+				if self:accept("OP", "**") then
+					table.insert(pairs_, { spread = self:parseExpression() })
+				else
+					local key = self:parseStarOrExpression()
+
+					if key.kind ~= "Starred" and self:accept("OP", ":") then
+						table.insert(pairs_, {
+							key = key,
+							value = self:parseExpression()
+						})
+					else
+						table.insert(elements, key)
+					end
+				end
+			end
+
+			self:expect("OP", "}", "',' or '}'")
+
+			if #elements > 0 then
+				if #pairs_ > 0 then
+					self:fail("cannot mix set items and 'key: value' pairs", token)
+				end
+
+				return AST.node("Set", token, { elements = elements })
+			end
+
+			return AST.node("Dict", token, { pairs = pairs_ })
+		end)()
+    end
+	self:fail("invalid syntax: expected an expression but found " .. describe(token))
+end
+
+return {
+	parse = function(tokens)
+		return newParser(tokens):parseModule()
+	end,
+}
