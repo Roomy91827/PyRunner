@@ -43,6 +43,9 @@ local function isTuple(value)
 end
 
 local function typeName(value)
+	if py.subtypes[value or false] then
+		return py.subtypes[value].name
+	end
 	if value == NONE or value == nil then
 		return "None"
 	elseif Numbers.isBoxed(value) then
@@ -79,13 +82,22 @@ local function represent(value, seen, quoted)
 		if not quoted then
 			return value
 		end
-		return "'" .. string.gsub(string.gsub(value, "[\\']", "\\%0"), "\n", "\\n") .. "'"
+		local escaped = string.gsub(string.gsub(value, "[\\']", "\\%0"), "[\n\r\t]", { ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" })
+		return "'" .. escaped .. "'"
+	elseif type(value) == "function" and py.typeNames[value] then
+		return "<class '" .. py.typeNames[value] .. "'>"
 	elseif type(value) == "function" and Builtins.__typenames[value] then
 		return "<class '" .. Builtins.__typenames[value] .. "'>"
 	elseif type(value) == "number" then
 		return Numbers.format(value)
 	elseif type(value) ~= "table" then
+		if type(value) == "function" and py.functionNames[value] then
+			return "<function " .. py.functionNames[value] .. " at 0x" .. (string.match(tostring(value), "0x(%x+)") or "0") .. ">"
+		end
 		return tostring(value)
+	end
+	if py.subtypes[value] then
+		return py.subtypes[value].repr(value, seen, represent)
 	end
 	local meta = getmetatable(value)
 	if quoted and meta and meta.__pyrepr then
@@ -338,7 +350,8 @@ function py.canon(key)
 	end
 	local meta = getmetatable(key)
 	if meta == TupleMeta then
-		local parts, changed = {}, false
+		-- a namedtuple is the same key as the plain tuple with its items
+		local parts, changed = {}, py.subtypes[key] ~= nil
 		for i, item in ipairs(key) do
 			parts[i] = py.canon(item)
 			if parts[i] ~= item then changed = true end
@@ -947,6 +960,16 @@ end
 -- The outer module is frozen, but this nested registry stays mutable.
 -- Weak keys so wrapped functions are collected with their wrappers.
 py.fnAttributes = setmetatable({}, { __mode = "k" })
+py.functionNames = setmetatable({}, { __mode = "k" }) -- function -> __name__, for <function name at 0x...>
+
+-- Dicts, lists and tuples that behave differently (collections): object -> description,
+-- and the functions that create them: function -> qualified type name.
+py.subtypes = setmetatable({}, { __mode = "k" })
+py.typeNames = setmetatable({}, { __mode = "k" })
+py.TupleMeta = TupleMeta
+function py.isDict(value)
+	return type(value) == "table" and getmetatable(value) == DictMeta
+end
 
 Builtins.Initialize({
 	isList = isList,
