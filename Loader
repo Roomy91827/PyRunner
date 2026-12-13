@@ -586,10 +586,10 @@ G2L["39"]["Text"] = [[PS>]];
 G2L["39"]["Name"] = [[Reopen]];
 G2L["39"]["Position"] = UDim2.new(0, 0, 0.8, 0);
 
-
 -- GitHub Module Loader
 
 local HttpService = game:GetService("HttpService")
+local RobloxRequire = require
 
 local ScriptURLs = {
 	[G2L["2"]] = RawClient,
@@ -615,6 +615,7 @@ local ScriptURLs = {
 }
 
 local ModuleCache = {}
+local ModuleLoaded = {}
 local ModuleLoading = {}
 
 local function Download(URL)
@@ -629,12 +630,16 @@ local function Download(URL)
 	return Result
 end
 
-local function require(Module)
-	if not ScriptURLs[Module] then
-		return require(Module)
+local CustomRequire
+
+CustomRequire = function(Module)
+	local URL = ScriptURLs[Module]
+
+	if not URL then
+		return RobloxRequire(Module)
 	end
 
-	if ModuleCache[Module] ~= nil then
+	if ModuleLoaded[Module] then
 		return ModuleCache[Module]
 	end
 
@@ -644,24 +649,26 @@ local function require(Module)
 
 	ModuleLoading[Module] = true
 
-	local Source = Download(ScriptURLs[Module])
-	local Closure, CompileError = loadstring(Source, Module.Name)
+	local Success, Result = pcall(function()
+		local Source = Download(URL)
 
-	if not Closure then
-		ModuleLoading[Module] = nil
-		error("Failed to compile " .. Module.Name .. ": " .. tostring(CompileError), 2)
-	end
+		local Closure, CompileError = loadstring(Source, Module.Name)
 
-	local Environment = setmetatable({
-		script = Module,
-		require = require,
-	}, {
-		__index = getfenv(0),
-	})
+		if not Closure then
+			error("Compilation failed: " .. tostring(CompileError))
+		end
 
-	setfenv(Closure, Environment)
+		local Environment = setmetatable({
+			script = Module,
+			require = CustomRequire,
+		}, {
+			__index = getfenv(0),
+		})
 
-	local Success, Result = pcall(Closure)
+		setfenv(Closure, Environment)
+
+		return Closure()
+	end)
 
 	ModuleLoading[Module] = nil
 
@@ -670,11 +677,12 @@ local function require(Module)
 	end
 
 	ModuleCache[Module] = Result
+	ModuleLoaded[Module] = true
 
 	return Result
 end
 
--- Load the client from GitHub.
+-- Download and execute the Client script.
 local ClientSource = Download(RawClient)
 local ClientClosure, ClientError = loadstring(ClientSource, "Client")
 
@@ -684,7 +692,7 @@ end
 
 local ClientEnvironment = setmetatable({
 	script = G2L["2"],
-	require = require,
+	require = CustomRequire,
 }, {
 	__index = getfenv(0),
 })
@@ -697,4 +705,4 @@ if not Success then
 	error("Client failed: " .. tostring(ErrorMessage))
 end
 
-return G2L["1"], require
+return G2L["1"], CustomRequire
