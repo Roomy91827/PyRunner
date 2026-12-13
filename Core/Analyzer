@@ -85,6 +85,18 @@ function Analyzer.analyze(module, diagnostics)
 		end
 	end
 
+	local function eachName(target, fn)
+		if target.kind == "Name" then
+			fn(target)
+		elseif target.kind == "Starred" then
+			eachName(target.value, fn)
+		elseif target.kind == "Tuple" or target.kind == "List" then
+			for _, element in target.elements do
+				eachName(element, fn)
+			end
+		end
+	end
+
 	local function declarations(scope, node)
 		if node.kind == "Global" or node.kind == "Nonlocal" then
 			for _, name in node.names do
@@ -158,6 +170,15 @@ function Analyzer.analyze(module, diagnostics)
 		elseif kind == "Lambda" then
 			collectFunction(node, scope)
 			return
+		elseif kind == "NamedExpr" then
+			-- `:=` inside a comprehension binds in the surrounding scope.
+			local owner = scope
+			while owner.kind == "comprehension" do
+				owner = owner.parent
+			end
+			collectTarget(owner, node.target, "plain")
+			collect(scope, node.value)
+			return
 		elseif kind == "ClassDef" then
 			
 			for _, decorator in node.decorators or {} do
@@ -165,8 +186,8 @@ function Analyzer.analyze(module, diagnostics)
 			end
 			
 			collectTarget(scope, AST.node("Name", node, { id = node.name }), "plain")
-			if node.base then
-				collect(scope, node.base)
+			for _, base in node.bases do
+				collect(scope, base)
 			end
 			-- A class body is not an enclosing scope for its methods.
 			for _, statement in node.body do
@@ -180,7 +201,9 @@ function Analyzer.analyze(module, diagnostics)
 		elseif kind == "ListComp" or kind == "GeneratorExp" then
 			local compScope = newScope(node, "comprehension", scope)
 			for _, target in node.targets do
-				bind(compScope, target.id, target)
+				eachName(target, function(name)
+					bind(compScope, name.id, name)
+				end)
 			end
 
 			-- The first iterable is evaluated in the surrounding scope.
@@ -405,8 +428,8 @@ function Analyzer.analyze(module, diagnostics)
 		elseif kind == "Lambda" then
 			visitFunction(node)
 		elseif kind == "ClassDef" then
-			if node.base then
-				visit(scope, node.base)
+			for _, base in node.bases do
+				visit(scope, base)
 			end
 			local name = asName(node, node.name)
 			use(scope, name, topLevel and node or nil)
@@ -424,7 +447,9 @@ function Analyzer.analyze(module, diagnostics)
 
 			local compScope = result.scopes[node]
 			for _, target in node.targets do
-				use(compScope, target)
+				eachName(target, function(name)
+					use(compScope, name)
+				end)
 			end
 
 			visit(compScope, node.element)
@@ -435,18 +460,23 @@ function Analyzer.analyze(module, diagnostics)
 			visit(scope, node.iter)
 			local owned = {}
 			for _, target in node.targets do
-				local binding = resolve(scope, target.id)
-				if binding then
-					activeLoops[binding] = (activeLoops[binding] or 0) + 1
-					table.insert(owned, binding)
-				end
-				use(scope, target)
+				eachName(target, function(name)
+					local binding = resolve(scope, name.id)
+					if binding then
+						activeLoops[binding] = (activeLoops[binding] or 0) + 1
+						table.insert(owned, binding)
+					end
+					use(scope, name)
+				end)
 			end
 			for _, statement in node.body do
 				visit(scope, statement)
 			end
 			for _, binding in owned do
 				activeLoops[binding] = activeLoops[binding] > 1 and activeLoops[binding] - 1 or nil
+			end
+			for _, statement in node.orelse or {} do
+				visit(scope, statement)
 			end
 		elseif kind == "Try" then
 			for _, statement in node.body do
@@ -487,6 +517,9 @@ function Analyzer.analyze(module, diagnostics)
 		elseif kind == "While" then
 			visit(scope, node.test)
 			for _, statement in node.body do
+				visit(scope, statement)
+			end
+			for _, statement in node.orelse or {} do
 				visit(scope, statement)
 			end
 		elseif kind == "AugAssign" then
