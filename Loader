@@ -18,13 +18,16 @@ local RawRandom = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/he
 local RawString = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Libraries/string"
 local RawTime = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Libraries/time"
 local RawFunctools = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Libraries/functools"
+local RawJson = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Libraries/json"
+local RawIo = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Libraries/io"
+local RawCollections = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Libraries/collections"
 
 local RawFolding = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Folding"
 local RawCodeEditor = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/CodeEditor"
 
 -- PYRUNNER
 
--- Instances: 68 | Scripts: 1 | Modules: 19 | Tags: 0
+-- Instances: 71 | Scripts: 1 | Modules: 22 | Tags: 0
 local G2L = {};
 
 -- StarterGui.PyRunner
@@ -125,8 +128,23 @@ G2L["13"]["Name"] = [[time]];
 
 
 -- StarterGui.PyRunner.TranslationModule.PythonLibraries.functools
-G2L["14"] = Instance.new("ModuleScript", G2L["e"]);
-G2L["14"]["Name"] = [[functools]];
+G2L["45"] = Instance.new("ModuleScript", G2L["e"]);
+G2L["45"]["Name"] = [[functools]];
+
+
+-- StarterGui.PyRunner.TranslationModule.PythonLibraries.io
+G2L["46"] = Instance.new("ModuleScript", G2L["e"]);
+G2L["46"]["Name"] = [[io]];
+
+
+-- StarterGui.PyRunner.TranslationModule.PythonLibraries.json
+G2L["47"] = Instance.new("ModuleScript", G2L["e"]);
+G2L["47"]["Name"] = [[json]];
+
+
+-- StarterGui.PyRunner.TranslationModule.PythonLibraries.collections
+G2L["48"] = Instance.new("ModuleScript", G2L["e"]);
+G2L["48"]["Name"] = [[collections]];
 
 
 -- StarterGui.PyRunner.MainFrame
@@ -703,7 +721,10 @@ local ScriptURLs = {
     [G2L["11"]] = RawBuiltins,
     [G2L["12"]] = RawString,
     [G2L["13"]] = RawTime,
-    [G2L["14"]] = RawFunctools,
+    [G2L["45"]] = RawFunctools,
+    [G2L["46"]] = RawIo,
+    [G2L["47"]] = RawJson,
+    [G2L["48"]] = RawCollections,
 
     [G2L["43"]] = RawFolding,
     [G2L["44"]] = RawCodeEditor,
