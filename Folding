@@ -1,0 +1,144 @@
+-- Indentation-based code folding.
+-- A folded block leaves one marker character at the end of its header line.
+-- The hidden lines are stored here, so the full program can always be rebuilt,
+-- even after the header line is edited, moved or copied.
+
+local Folding = {}
+
+-- Private-use characters U+F100..U+F1FF, one per fold.
+Folding.MARKER = "\239[\132-\135][\128-\191]"
+
+local Hidden = {} -- marker -> hidden text
+local Count = 0
+
+local function indentOf(Line)
+	return #string.match(Line, "^[ \t]*")
+end
+
+local function isBlank(Line)
+	return string.match(Line, "^%s*$") ~= nil
+end
+
+-- Last line of the block under Lines[Index], or nil if there is no block.
+function Folding.blockEnd(Lines, Index)
+	if isBlank(Lines[Index]) then
+		return nil
+	end
+
+	local Indent = indentOf(Lines[Index])
+	local Last = nil
+
+	for I = Index + 1, #Lines do
+		if not isBlank(Lines[I]) then
+			if indentOf(Lines[I]) <= Indent then
+				break
+			end
+			Last = I
+		end
+	end
+
+	return Last
+end
+
+function Folding.isFolded(Line)
+	return string.find(Line, Folding.MARKER) ~= nil
+end
+
+-- Puts back one level of hidden lines for a single visible line.
+local function openLine(Line)
+	local Blocks = {}
+
+	local Header = string.gsub(Line, " ?(" .. Folding.MARKER .. ")", function(Marker)
+		if Hidden[Marker] then
+			table.insert(Blocks, Hidden[Marker])
+			return ""
+		end
+		return nil
+	end)
+
+	table.insert(Blocks, 1, Header)
+
+	return table.concat(Blocks, "\n")
+end
+
+-- The full program behind the visible text.
+function Folding.expand(Text)
+	local Out = {}
+
+	for _, Line in string.split(Text, "\n") do
+		local Opened = openLine(Line)
+		table.insert(Out, if Opened == Line then Line else Folding.expand(Opened))
+	end
+
+	return table.concat(Out, "\n")
+end
+
+-- Folds or unfolds the block at visible line Index and returns the new text.
+function Folding.toggle(Text, Index)
+	local Lines = string.split(Text, "\n")
+	local Line = Lines[Index]
+
+	if not Line then
+		return Text
+	end
+
+	if Folding.isFolded(Line) then
+		Lines[Index] = openLine(Line)
+	else
+		local Last = Folding.blockEnd(Lines, Index)
+
+		if not Last then
+			return Text
+		end
+
+		Count = Count % 256 + 1
+		local Marker = utf8.char(0xF100 + Count - 1)
+		Hidden[Marker] = table.concat(Lines, "\n", Index + 1, Last)
+
+		for _ = Index + 1, Last do
+			table.remove(Lines, Index + 1)
+		end
+
+		Lines[Index] = Line .. " " .. Marker
+	end
+
+	return table.concat(Lines, "\n")
+end
+
+-- Real line number of every visible line.
+function Folding.lineNumbers(Text)
+	local Numbers = {}
+	local Real = 1
+
+	for Index, Line in string.split(Text, "\n") do
+		Numbers[Index] = Real
+		Real += #string.split(Folding.expand(Line), "\n")
+	end
+
+	return Numbers
+end
+
+-- If an edit removed just a marker (backspace at the end of a folded line),
+-- returns the text with that block opened instead of losing the hidden code.
+function Folding.repair(Old, New)
+	if #Old ~= #New + 3 then
+		return nil
+	end
+
+	for Start, Marker in string.gmatch(Old, "()(" .. Folding.MARKER .. ")") do
+		if Hidden[Marker] and string.sub(Old, 1, Start - 1) .. string.sub(Old, Start + 3) == New then
+			local Lines = string.split(Old, "\n")
+			for Index, Line in Lines do
+				if string.find(Line, Marker, 1, true) then
+					Lines[Index] = openLine(Line)
+					break
+				end
+			end
+			return table.concat(Lines, "\n")
+		end
+	end
+
+	return nil
+end
+
+return Folding
