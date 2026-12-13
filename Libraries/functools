@@ -1,0 +1,982 @@
+local Runtime = require(script.Parent.Parent.Runtime)
+
+local Functools = {}
+
+----------------------------------------------------------------
+-- INTERNAL HELPERS
+----------------------------------------------------------------
+
+local NONE = Runtime.NONE
+
+local NIL = {}
+
+-- Metadata lives in the Runtime's function-attribute registry so the
+-- Interpreter resolves attribute access on wrappers (fn.cache_info()).
+local FunctionMetadata = Runtime.fnAttributes
+
+local function isNone(value)
+	return value == nil or (NONE ~= nil and value == NONE)
+end
+
+local function packValue(value)
+	if value == nil then
+		return NIL
+	end
+
+	return value
+end
+
+local function unpackValue(value)
+	if value == NIL then
+		return NONE
+	end
+
+	return value
+end
+
+local function checkCallable(value, name)
+	assert(
+		type(value) == "function",
+		"TypeError: expected a callable for '" .. name .. "'"
+	)
+
+	return value
+end
+
+local function getMetadata(func)
+	local metadata = FunctionMetadata[func]
+
+	if not metadata then
+		metadata = {}
+		FunctionMetadata[func] = metadata
+	end
+
+	return metadata
+end
+
+local function copyTable(source)
+	local result = {}
+
+	for key, value in pairs(source or {}) do
+		result[key] = value
+	end
+
+	return result
+end
+
+local function getPythonType(value)
+	if value == NIL or isNone(value) then
+		return "NoneType"
+	end
+
+	if Runtime.isList and Runtime.isList(value) then
+		return "list"
+	end
+
+	if Runtime.isTuple and Runtime.isTuple(value) then
+		return "tuple"
+	end
+
+	if Runtime.isDict and Runtime.isDict(value) then
+		return "dict"
+	end
+
+	local kind = type(value)
+
+	if kind == "number" then
+		return "float"
+	elseif kind == "string" then
+		return "str"
+	elseif kind == "boolean" then
+		return "bool"
+	elseif kind == "function" then
+		return "function"
+	end
+
+	return kind
+end
+
+----------------------------------------------------------------
+-- SIGNATURES
+----------------------------------------------------------------
+
+Functools.__signatures = {
+	reduce = {
+		{name = "function"},
+		{name = "iterable"},
+		{name = "initializer", default = true},
+	},
+
+	partial = {
+		{name = "func"},
+		{name = "args", variadic = true},
+	},
+
+	partialmethod = {
+		{name = "func"},
+		{name = "args", variadic = true},
+	},
+
+	cache = {
+		{name = "func"},
+	},
+
+	lru_cache = {
+		{name = "maxsize", default = true},
+	},
+
+	cmp_to_key = {
+		{name = "mycmp"},
+	},
+
+	wraps = {
+		{name = "wrapped"},
+		{name = "assigned", default = true},
+		{name = "updated", default = true},
+	},
+
+	update_wrapper = {
+		{name = "wrapper"},
+		{name = "wrapped"},
+		{name = "assigned", default = true},
+		{name = "updated", default = true},
+	},
+
+	cached_property = {
+		{name = "func"},
+	},
+
+	total_ordering = {
+		{name = "cls"},
+	},
+
+	singledispatch = {
+		{name = "func"},
+	},
+
+	singledispatchmethod = {
+		{name = "func"},
+	},
+}
+
+----------------------------------------------------------------
+-- reduce
+----------------------------------------------------------------
+
+Functools.reduce = function(func, iterable, initializer)
+	checkCallable(func, "function")
+
+	local values = {}
+	local count = 0
+
+	for _, item in Runtime.iter(iterable) do
+		count += 1
+		values[count] = packValue(item)
+	end
+
+	local accumulator
+	local start
+
+	if initializer ~= nil then
+		accumulator = packValue(initializer)
+		start = 1
+	else
+		if count == 0 then
+			error(
+				"TypeError: reduce() of empty iterable with no initial value",
+				2
+			)
+		end
+
+		accumulator = values[1]
+		start = 2
+	end
+
+	for i = start, count do
+		accumulator = packValue(
+			func(
+				unpackValue(accumulator),
+				unpackValue(values[i])
+			)
+		)
+	end
+
+	return unpackValue(accumulator)
+end
+
+----------------------------------------------------------------
+-- partial
+----------------------------------------------------------------
+
+Functools.partial = function(func, ...)
+	checkCallable(func, "func")
+
+	local stored = table.pack(...)
+
+	local wrapper = function(...)
+		local passed = table.pack(...)
+		local combined = {
+			n = stored.n + passed.n,
+		}
+
+		for i = 1, stored.n do
+			combined[i] = stored[i]
+		end
+
+		for i = 1, passed.n do
+			combined[stored.n + i] = passed[i]
+		end
+
+		return func(table.unpack(combined, 1, combined.n))
+	end
+
+	local metadata = getMetadata(wrapper)
+	metadata.partial = true
+	metadata.func = func
+	metadata.args = stored
+
+	return wrapper
+end
+
+----------------------------------------------------------------
+-- partialmethod
+--
+-- Function-based implementation.
+-- Full descriptor behavior requires Runtime class integration.
+----------------------------------------------------------------
+
+Functools.partialmethod = function(func, ...)
+	checkCallable(func, "func")
+
+	local stored = table.pack(...)
+
+	local descriptor = {
+		func = func,
+		args = stored,
+		__partialmethod = true,
+	}
+
+	function descriptor:__get__(instance)
+		if instance == nil then
+			return descriptor
+		end
+
+		return function(...)
+			local passed = table.pack(...)
+			local combined = {
+				n = stored.n + passed.n + 1,
+			}
+
+			combined[1] = instance
+
+			for i = 1, stored.n do
+				combined[i + 1] = stored[i]
+			end
+
+			for i = 1, passed.n do
+				combined[stored.n + i + 1] = passed[i]
+			end
+
+			return func(table.unpack(combined, 1, combined.n))
+		end
+	end
+
+	return descriptor
+end
+
+----------------------------------------------------------------
+-- CACHE KEY GENERATION
+----------------------------------------------------------------
+
+local function cacheKeyPart(value, seen)
+	if value == NIL then
+		return "z"
+	end
+
+	if isNone(value) then
+		return "z"
+	end
+
+	local kind = type(value)
+
+	if kind == "number" then
+		if value ~= value then
+			return "n:nan"
+		elseif value == math.huge then
+			return "n:inf"
+		elseif value == -math.huge then
+			return "n:-inf"
+		elseif value == 0 then
+			return "n:0"
+		end
+
+		return "n:" .. string.format("%.17g", value)
+
+	elseif kind == "string" then
+		return "s" .. #value .. ":" .. value
+
+	elseif kind == "boolean" then
+		return "b:" .. tostring(value)
+
+	elseif Runtime.isList and Runtime.isList(value) then
+		if seen[value] then
+			return nil
+		end
+
+		seen[value] = true
+
+		local parts = {}
+
+		for i = 1, #value do
+			local part = cacheKeyPart(value[i], seen)
+
+			if part == nil then
+				seen[value] = nil
+				return nil
+			end
+
+			parts[i] = part
+		end
+
+		seen[value] = nil
+
+		return "l[" .. table.concat(parts, ",") .. "]"
+
+	elseif Runtime.isTuple and Runtime.isTuple(value) then
+		if seen[value] then
+			return nil
+		end
+
+		seen[value] = true
+
+		local parts = {}
+
+		for i = 1, #value do
+			local part = cacheKeyPart(value[i], seen)
+
+			if part == nil then
+				seen[value] = nil
+				return nil
+			end
+
+			parts[i] = part
+		end
+
+		seen[value] = nil
+
+		return "t[" .. table.concat(parts, ",") .. "]"
+	end
+
+	return nil
+end
+
+local function cacheKey(args, n)
+	local parts = {}
+	local seen = {}
+
+	for i = 1, n do
+		local part = cacheKeyPart(args[i], seen)
+
+		if part == nil then
+			return nil
+		end
+
+		parts[i] = part
+	end
+
+	return "(" .. table.concat(parts, ",") .. ")"
+end
+
+----------------------------------------------------------------
+-- CACHE IMPLEMENTATION
+----------------------------------------------------------------
+
+local function memoize(func, maxsize)
+	local results = {}
+	local order = {}
+
+	local hits = 0
+	local misses = 0
+
+	local function touch(key)
+		for i, existing in ipairs(order) do
+			if existing == key then
+				table.remove(order, i)
+				break
+			end
+		end
+
+		table.insert(order, key)
+	end
+
+	local wrapper
+
+	wrapper = function(...)
+		local args = table.pack(...)
+		local key = cacheKey(args, args.n)
+
+		if key == nil or maxsize == 0 then
+			return func(...)
+		end
+
+		local box = results[key]
+
+		if box ~= nil then
+			hits += 1
+			touch(key)
+
+			return unpackValue(box.value)
+		end
+
+		misses += 1
+
+		local result = packValue(func(...))
+
+		if maxsize ~= nil and maxsize >= 0 then
+			if #order >= maxsize then
+				local evicted = table.remove(order, 1)
+
+				if evicted then
+					results[evicted] = nil
+				end
+			end
+		end
+
+		results[key] = {
+			value = result,
+		}
+
+		touch(key)
+
+		return unpackValue(result)
+	end
+
+	local metadata = getMetadata(wrapper)
+
+	metadata.wrapped = func
+	metadata.cache = results
+	metadata.cache_order = order
+	metadata.cache_hits = function()
+		return hits
+	end
+	metadata.cache_misses = function()
+		return misses
+	end
+	metadata.cache_maxsize = maxsize
+
+	metadata.cache_clear = function()
+		table.clear(results)
+		table.clear(order)
+
+		hits = 0
+		misses = 0
+	end
+
+	metadata.cache_info = function()
+		return {
+			hits = hits,
+			misses = misses,
+			maxsize = maxsize,
+			currsize = #order,
+		}
+	end
+
+	metadata.cache_parameters = function()
+		return {
+			maxsize = maxsize,
+			typed = false,
+		}
+	end
+
+	return wrapper
+end
+
+----------------------------------------------------------------
+-- cache
+----------------------------------------------------------------
+
+Functools.cache = function(func)
+	checkCallable(func, "func")
+
+	return memoize(func, nil)
+end
+
+----------------------------------------------------------------
+-- lru_cache
+----------------------------------------------------------------
+
+Functools.lru_cache = function(maxsize)
+	if maxsize == nil then
+		maxsize = 128
+	end
+
+	if type(maxsize) == "function" then
+		return memoize(maxsize, nil)
+	end
+
+	if maxsize ~= nil then
+		assert(
+			type(maxsize) == "number"
+				and maxsize == math.floor(maxsize),
+			"TypeError: maxsize must be an integer or None"
+		)
+	end
+
+	if maxsize ~= nil and maxsize < 0 then
+		maxsize = 0
+	end
+
+	return function(func)
+		checkCallable(func, "func")
+
+		return memoize(func, maxsize)
+	end
+end
+
+----------------------------------------------------------------
+-- cache_info / cache_clear / cache_parameters
+--
+-- Attached to the wrapper as function attributes (fn.cache_info()),
+-- matching Python. These module helpers remain for the helper form
+-- (functools.cache_info(fn)).
+----------------------------------------------------------------
+
+Functools.cache_info = function(func)
+	local metadata = FunctionMetadata[func]
+
+	if not metadata or not metadata.cache_info then
+		error("TypeError: function is not wrapped by cache or lru_cache", 2)
+	end
+
+	return metadata.cache_info()
+end
+
+Functools.cache_clear = function(func)
+	local metadata = FunctionMetadata[func]
+
+	if not metadata or not metadata.cache_clear then
+		error("TypeError: function is not wrapped by cache or lru_cache", 2)
+	end
+
+	metadata.cache_clear()
+end
+
+Functools.cache_parameters = function(func)
+	local metadata = FunctionMetadata[func]
+
+	if not metadata or metadata.cache_parameters == nil then
+		error("TypeError: function is not wrapped by lru_cache", 2)
+	end
+
+	return metadata.cache_parameters()
+end
+
+----------------------------------------------------------------
+-- cmp_to_key
+----------------------------------------------------------------
+
+Functools.cmp_to_key = function(mycmp)
+	checkCallable(mycmp, "mycmp")
+
+	local Key = {}
+
+	Key.__index = Key
+
+	function Key.new(value)
+		return setmetatable({
+			obj = value,
+		}, Key)
+	end
+
+	function Key:__lt(other)
+		return mycmp(self.obj, other.obj) < 0
+	end
+
+	function Key:__le(other)
+		return mycmp(self.obj, other.obj) <= 0
+	end
+
+	function Key:__eq(other)
+		return mycmp(self.obj, other.obj) == 0
+	end
+
+	function Key:__gt(other)
+		return mycmp(self.obj, other.obj) > 0
+	end
+
+	function Key:__ge(other)
+		return mycmp(self.obj, other.obj) >= 0
+	end
+
+	return function(value)
+		return Key.new(value)
+	end
+end
+
+----------------------------------------------------------------
+-- update_wrapper
+----------------------------------------------------------------
+
+Functools.update_wrapper = function(wrapper, wrapped, assigned, updated)
+	checkCallable(wrapper, "wrapper")
+	checkCallable(wrapped, "wrapped")
+
+	local source = getMetadata(wrapped)
+	local destination = getMetadata(wrapper)
+
+	assigned = assigned or {
+		"__module__",
+		"__name__",
+		"__qualname__",
+		"__doc__",
+		"__annotations__",
+	}
+
+	updated = updated or {
+		"__dict__",
+	}
+
+	for _, name in ipairs(assigned) do
+		if source[name] ~= nil then
+			destination[name] = source[name]
+		end
+	end
+
+	for _, name in ipairs(updated) do
+		if type(source[name]) == "table" then
+			destination[name] = destination[name] or {}
+
+			for key, value in pairs(source[name]) do
+				destination[name][key] = value
+			end
+		end
+	end
+
+	destination.__wrapped__ = wrapped
+
+	return wrapper
+end
+
+----------------------------------------------------------------
+-- wraps
+----------------------------------------------------------------
+
+Functools.wraps = function(wrapped, assigned, updated)
+	checkCallable(wrapped, "wrapped")
+
+	return function(wrapper)
+		return Functools.update_wrapper(
+			wrapper,
+			wrapped,
+			assigned,
+			updated
+		)
+	end
+end
+
+----------------------------------------------------------------
+-- Function metadata helpers
+----------------------------------------------------------------
+
+Functools.set_metadata = function(func, name, value)
+	checkCallable(func, "func")
+
+	local metadata = getMetadata(func)
+	metadata[name] = value
+
+	return value
+end
+
+Functools.get_metadata = function(func, name)
+	checkCallable(func, "func")
+
+	local metadata = FunctionMetadata[func]
+
+	if not metadata then
+		return nil
+	end
+
+	return metadata[name]
+end
+
+----------------------------------------------------------------
+-- cached_property
+--
+-- Returns a descriptor-like object.
+-- Runtime's class attribute lookup must recognize __get__ for
+-- automatic Python property behavior.
+----------------------------------------------------------------
+
+Functools.cached_property = function(func)
+	checkCallable(func, "func")
+
+	local descriptor = {
+		func = func,
+		__cached_property = true,
+	}
+
+	function descriptor:__get__(instance, owner)
+		if instance == nil then
+			return descriptor
+		end
+
+		local cache = instance.__dict__
+
+		if type(cache) ~= "table" then
+			cache = {}
+			instance.__dict__ = cache
+		end
+
+		if cache[descriptor] ~= nil then
+			return cache[descriptor]
+		end
+
+		local result = func(instance)
+
+		cache[descriptor] = result
+
+		return result
+	end
+
+	return descriptor
+end
+
+----------------------------------------------------------------
+-- total_ordering
+--
+-- Adds missing comparison methods to a class table.
+----------------------------------------------------------------
+
+Functools.total_ordering = function(cls)
+	assert(
+		type(cls) == "table",
+		"TypeError: total_ordering requires a class"
+	)
+
+	local roots = {
+		"__lt",
+		"__le",
+		"__gt",
+		"__ge",
+	}
+
+	local root
+
+	for _, name in ipairs(roots) do
+		if type(cls[name]) == "function" then
+			root = name
+			break
+		end
+	end
+
+	if not root then
+		error(
+			"ValueError: must define at least one ordering operation",
+			2
+		)
+	end
+
+	local eq = cls.__eq
+
+	if type(eq) ~= "function" then
+		eq = function(a, b)
+			return a == b
+		end
+	end
+
+	local lt = cls.__lt
+	local le = cls.__le
+	local gt = cls.__gt
+	local ge = cls.__ge
+
+	if root == "__lt" then
+		cls.__le = cls.__le or function(a, b)
+			return lt(a, b) or eq(a, b)
+		end
+
+		cls.__gt = cls.__gt or function(a, b)
+			return not lt(a, b) and not eq(a, b)
+		end
+
+		cls.__ge = cls.__ge or function(a, b)
+			return not lt(a, b)
+		end
+
+	elseif root == "__le" then
+		cls.__lt = cls.__lt or function(a, b)
+			return le(a, b) and not eq(a, b)
+		end
+
+		cls.__gt = cls.__gt or function(a, b)
+			return not le(a, b)
+		end
+
+		cls.__ge = cls.__ge or function(a, b)
+			return not le(a, b) or eq(a, b)
+		end
+
+	elseif root == "__gt" then
+		cls.__lt = cls.__lt or function(a, b)
+			return gt(b, a)
+		end
+
+		cls.__ge = cls.__ge or function(a, b)
+			return gt(b, a) or eq(a, b)
+		end
+
+		cls.__le = cls.__le or function(a, b)
+			return not gt(a, b)
+		end
+
+	elseif root == "__ge" then
+		cls.__lt = cls.__lt or function(a, b)
+			return not ge(a, b)
+		end
+
+		cls.__le = cls.__le or function(a, b)
+			return ge(b, a)
+		end
+
+		cls.__gt = cls.__gt or function(a, b)
+			return not ge(b, a) and not eq(a, b)
+		end
+	end
+
+	return cls
+end
+
+----------------------------------------------------------------
+-- singledispatch
+--
+-- Dispatches using the Runtime-visible Python type name.
+-- Registration is exposed through singledispatch_register().
+----------------------------------------------------------------
+
+Functools.singledispatch = function(func)
+	checkCallable(func, "func")
+
+	local registry = {
+		object = func,
+	}
+
+	local dispatcher
+
+	dispatcher = function(...)
+		local args = table.pack(...)
+
+		if args.n == 0 then
+			return func(...)
+		end
+
+		local typeName = getPythonType(args[1])
+		local implementation = registry[typeName] or registry.object
+
+		return implementation(...)
+	end
+
+	local metadata = getMetadata(dispatcher)
+
+	metadata.singledispatch = true
+	metadata.registry = registry
+	metadata.dispatch = function(typeName)
+		return registry[typeName] or registry.object
+	end
+
+	return dispatcher
+end
+
+Functools.singledispatch_register = function(dispatcher, typeName, func)
+	checkCallable(dispatcher, "dispatcher")
+	checkCallable(func, "func")
+
+	local metadata = FunctionMetadata[dispatcher]
+
+	if not metadata or not metadata.singledispatch then
+		error("TypeError: expected a singledispatch function", 2)
+	end
+
+	assert(
+		type(typeName) == "string",
+		"TypeError: type name must be a string"
+	)
+
+	metadata.registry[typeName] = func
+
+	return func
+end
+
+Functools.singledispatch_dispatch = function(dispatcher, typeName)
+	local metadata = FunctionMetadata[dispatcher]
+
+	if not metadata or not metadata.singledispatch then
+		error("TypeError: expected a singledispatch function", 2)
+	end
+
+	return metadata.dispatch(typeName)
+end
+
+Functools.singledispatch_registry = function(dispatcher)
+	local metadata = FunctionMetadata[dispatcher]
+
+	if not metadata or not metadata.singledispatch then
+		error("TypeError: expected a singledispatch function", 2)
+	end
+
+	return copyTable(metadata.registry)
+end
+
+----------------------------------------------------------------
+-- singledispatchmethod
+--
+-- Function-based method dispatcher.
+-- Descriptor binding requires Runtime class integration.
+----------------------------------------------------------------
+
+Functools.singledispatchmethod = function(func)
+	checkCallable(func, "func")
+
+	local dispatcher = Functools.singledispatch(func)
+
+	local descriptor = {
+		dispatcher = dispatcher,
+		__singledispatchmethod = true,
+	}
+
+	function descriptor:__get__(instance)
+		if instance == nil then
+			return descriptor
+		end
+
+		return function(...)
+			return dispatcher(instance, ...)
+		end
+	end
+
+	return descriptor
+end
+
+----------------------------------------------------------------
+-- __all__
+----------------------------------------------------------------
+
+Functools.__all__ = {
+	"reduce",
+	"partial",
+	"partialmethod",
+	"cache",
+	"lru_cache",
+	"cache_info",
+	"cache_clear",
+	"cache_parameters",
+	"cmp_to_key",
+	"wraps",
+	"update_wrapper",
+	"cached_property",
+	"total_ordering",
+	"singledispatch",
+	"singledispatchmethod",
+	"singledispatch_register",
+	"singledispatch_dispatch",
+	"singledispatch_registry",
+}
+return Functools

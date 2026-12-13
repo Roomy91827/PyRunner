@@ -1,0 +1,700 @@
+local RawClient = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Client"
+local RawTranslation = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Translation"
+
+local RawAST = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Core/AST"
+local RawAnalyzer = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Core/Analyzer"
+local RawCoroutines = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Core/Coroutines"
+local RawInterpreter = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Core/Interpreter"
+local RawLexer = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Core/Lexer"
+local RawMatch = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Core/Match"
+local RawNumbers = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Core/Numbers"
+local RawParser = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Core/Parser"
+local RawRuntime = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Core/Runtime"
+local RawTests = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Core/Tests"
+
+local RawBuiltins = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Libraries/builtins"
+local RawMath = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Libraries/math"
+local RawRandom = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Libraries/random"
+local RawString = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Libraries/string"
+local RawTime = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Libraries/time"
+local RawFunctools = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Libraries/functools"
+
+local HttpService = game:GetService("HttpService")
+
+local function CreateScript(Name, URL, Parent, ClassName)
+	ClassName = ClassName or "ModuleScript"
+
+	local Success, Source = pcall(function()
+		return HttpService:GetAsync(URL)
+	end)
+
+	if not Success then
+		warn("Failed to download " .. Name .. ": " .. tostring(Source))
+		return nil
+	end
+
+	local NewScript = Instance.new(ClassName)
+	NewScript.Name = Name
+	NewScript.Source = Source
+	NewScript.Parent = Parent
+
+	return NewScript
+end
+
+--[=[
+ d888b  db    db d888888b      .d888b.      db      db    db  .d8b.  
+88' Y8b 88    88   `88'        VP  `8D      88      88    88 d8' `8b 
+88      88    88    88            odD'      88      88    88 88ooo88 
+88  ooo 88    88    88          .88'        88      88    88 88~~~88 
+88. ~8~ 88b  d88   .88.        j88.         88booo. 88b  d88 88   88    @uniquadev
+ Y888P  ~Y8888P' Y888888P      888888D      Y88888P ~Y8888P' YP   YP  CONVERTER 
+]=]
+
+-- Instances: 57 | Scripts: 1 | Modules: 17 | Tags: 0
+local G2L = {};
+
+-- StarterGui.PyRunner
+G2L["1"] = Instance.new("ScreenGui", game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui"));
+G2L["1"]["DisplayOrder"] = 10;
+G2L["1"]["Name"] = [[PyRunner]];
+G2L["1"]["ResetOnSpawn"] = false;
+
+
+-- StarterGui.PyRunner.Client
+G2L["2"] = Instance.new("LocalScript", G2L["1"]);
+G2L["2"]["Name"] = [[Client]];
+
+
+-- StarterGui.PyRunner.TranslationModule
+G2L["3"] = Instance.new("ModuleScript", G2L["1"]);
+G2L["3"]["Name"] = [[TranslationModule]];
+
+
+-- StarterGui.PyRunner.TranslationModule.AST
+G2L["4"] = Instance.new("ModuleScript", G2L["3"]);
+G2L["4"]["Name"] = [[AST]];
+
+
+-- StarterGui.PyRunner.TranslationModule.Lexer
+G2L["5"] = Instance.new("ModuleScript", G2L["3"]);
+G2L["5"]["Name"] = [[Lexer]];
+
+
+-- StarterGui.PyRunner.TranslationModule.Parser
+G2L["6"] = Instance.new("ModuleScript", G2L["3"]);
+G2L["6"]["Name"] = [[Parser]];
+
+
+-- StarterGui.PyRunner.TranslationModule.Analyzer
+G2L["7"] = Instance.new("ModuleScript", G2L["3"]);
+G2L["7"]["Name"] = [[Analyzer]];
+
+
+-- StarterGui.PyRunner.TranslationModule.Runtime
+G2L["8"] = Instance.new("ModuleScript", G2L["3"]);
+G2L["8"]["Name"] = [[Runtime]];
+
+
+-- StarterGui.PyRunner.TranslationModule.Interpreter
+G2L["9"] = Instance.new("ModuleScript", G2L["3"]);
+G2L["9"]["Name"] = [[Interpreter]];
+
+
+-- StarterGui.PyRunner.TranslationModule.Tests
+G2L["a"] = Instance.new("ModuleScript", G2L["3"]);
+G2L["a"]["Name"] = [[Tests]];
+
+
+-- StarterGui.PyRunner.TranslationModule.Numbers
+G2L["b"] = Instance.new("ModuleScript", G2L["3"]);
+G2L["b"]["Name"] = [[Numbers]];
+
+
+-- StarterGui.PyRunner.TranslationModule.Coroutines
+G2L["c"] = Instance.new("ModuleScript", G2L["3"]);
+G2L["c"]["Name"] = [[Coroutines]];
+
+
+-- StarterGui.PyRunner.TranslationModule.Match
+G2L["d"] = Instance.new("ModuleScript", G2L["3"]);
+G2L["d"]["Name"] = [[Match]];
+
+
+-- StarterGui.PyRunner.TranslationModule.PythonLibraries
+G2L["e"] = Instance.new("Folder", G2L["3"]);
+G2L["e"]["Name"] = [[PythonLibraries]];
+
+
+-- StarterGui.PyRunner.TranslationModule.PythonLibraries.math
+G2L["f"] = Instance.new("ModuleScript", G2L["e"]);
+G2L["f"]["Name"] = [[math]];
+
+
+-- StarterGui.PyRunner.TranslationModule.PythonLibraries.random
+G2L["10"] = Instance.new("ModuleScript", G2L["e"]);
+G2L["10"]["Name"] = [[random]];
+
+
+-- StarterGui.PyRunner.TranslationModule.PythonLibraries.builtins
+G2L["11"] = Instance.new("ModuleScript", G2L["e"]);
+G2L["11"]["Name"] = [[builtins]];
+
+
+-- StarterGui.PyRunner.TranslationModule.PythonLibraries.string
+G2L["12"] = Instance.new("ModuleScript", G2L["e"]);
+G2L["12"]["Name"] = [[string]];
+
+
+-- StarterGui.PyRunner.TranslationModule.PythonLibraries.time
+G2L["13"] = Instance.new("ModuleScript", G2L["e"]);
+G2L["13"]["Name"] = [[time]];
+
+
+-- StarterGui.PyRunner.TranslationModule.PythonLibraries.functools
+G2L["14"] = Instance.new("ModuleScript", G2L["e"]);
+G2L["14"]["Name"] = [[functools]];
+
+
+-- StarterGui.PyRunner.MainFrame
+G2L["15"] = Instance.new("Frame", G2L["1"]);
+G2L["15"]["Visible"] = false;
+G2L["15"]["BorderSizePixel"] = 0;
+G2L["15"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["15"]["Size"] = UDim2.new(0.6, 0, 0.6, 0);
+G2L["15"]["Position"] = UDim2.new(0.2, 0, 0.12, 0);
+G2L["15"]["Name"] = [[MainFrame]];
+G2L["15"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.TabFrame
+G2L["16"] = Instance.new("Frame", G2L["15"]);
+G2L["16"]["Active"] = true;
+G2L["16"]["BorderSizePixel"] = 0;
+G2L["16"]["BackgroundColor3"] = Color3.fromRGB(241, 241, 241);
+G2L["16"]["AnchorPoint"] = Vector2.new(0.5, 0);
+G2L["16"]["Size"] = UDim2.new(1, 0, 0.065, 0);
+G2L["16"]["Position"] = UDim2.new(0.5, 0, 0, 0);
+G2L["16"]["Name"] = [[TabFrame]];
+
+
+-- StarterGui.PyRunner.MainFrame.TabFrame.TextLabel
+G2L["17"] = Instance.new("TextLabel", G2L["16"]);
+G2L["17"]["BorderSizePixel"] = 0;
+G2L["17"]["TextSize"] = 15;
+G2L["17"]["TextXAlignment"] = Enum.TextXAlignment.Left;
+G2L["17"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["17"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["17"]["TextColor3"] = Color3.fromRGB(0, 0, 0);
+G2L["17"]["BackgroundTransparency"] = 1;
+G2L["17"]["AnchorPoint"] = Vector2.new(0, 0.5);
+G2L["17"]["Size"] = UDim2.new(0.7, 0, 1, 0);
+G2L["17"]["Text"] = [[PyRunner]];
+G2L["17"]["Position"] = UDim2.new(0, 0, 0.5, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.TabFrame.TextLabel.UIPadding
+G2L["18"] = Instance.new("UIPadding", G2L["17"]);
+G2L["18"]["PaddingLeft"] = UDim.new(0.02, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.TabFrame.Minimize
+G2L["19"] = Instance.new("TextButton", G2L["16"]);
+G2L["19"]["BorderSizePixel"] = 0;
+G2L["19"]["TextSize"] = 15;
+G2L["19"]["TextColor3"] = Color3.fromRGB(0, 0, 0);
+G2L["19"]["BackgroundColor3"] = Color3.fromRGB(241, 241, 241);
+G2L["19"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["19"]["Size"] = UDim2.new(0.06, 0, 1, 0);
+G2L["19"]["Text"] = [[_]];
+G2L["19"]["Name"] = [[Minimize]];
+G2L["19"]["Position"] = UDim2.new(0.82, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.TabFrame.Maximize
+G2L["1a"] = Instance.new("TextButton", G2L["16"]);
+G2L["1a"]["BorderSizePixel"] = 0;
+G2L["1a"]["TextSize"] = 15;
+G2L["1a"]["TextColor3"] = Color3.fromRGB(0, 0, 0);
+G2L["1a"]["BackgroundColor3"] = Color3.fromRGB(241, 241, 241);
+G2L["1a"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["1a"]["Size"] = UDim2.new(0.06, 0, 1, 0);
+G2L["1a"]["Text"] = [[□]];
+G2L["1a"]["Name"] = [[Maximize]];
+G2L["1a"]["Position"] = UDim2.new(0.88, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.TabFrame.Close
+G2L["1b"] = Instance.new("TextButton", G2L["16"]);
+G2L["1b"]["BorderSizePixel"] = 0;
+G2L["1b"]["TextSize"] = 15;
+G2L["1b"]["TextColor3"] = Color3.fromRGB(0, 0, 0);
+G2L["1b"]["BackgroundColor3"] = Color3.fromRGB(241, 241, 241);
+G2L["1b"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["1b"]["Size"] = UDim2.new(0.06, 0, 1, 0);
+G2L["1b"]["Text"] = [[X]];
+G2L["1b"]["Name"] = [[Close]];
+G2L["1b"]["Position"] = UDim2.new(0.94, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame
+G2L["1c"] = Instance.new("Frame", G2L["15"]);
+G2L["1c"]["BorderSizePixel"] = 0;
+G2L["1c"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["1c"]["AnchorPoint"] = Vector2.new(0.5, 1);
+G2L["1c"]["Size"] = UDim2.new(1, 0, 0.875, 0);
+G2L["1c"]["Position"] = UDim2.new(0.5, 0, 1, 0);
+G2L["1c"]["Name"] = [[ConsoleFrame]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.UIStroke
+G2L["1d"] = Instance.new("UIStroke", G2L["1c"]);
+G2L["1d"]["Color"] = Color3.fromRGB(111, 111, 111);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Editor
+G2L["1e"] = Instance.new("ScrollingFrame", G2L["1c"]);
+G2L["1e"]["ScrollingDirection"] = Enum.ScrollingDirection.Y;
+G2L["1e"]["BorderSizePixel"] = 0;
+G2L["1e"]["CanvasSize"] = UDim2.new(0, 0, 0, 0);
+G2L["1e"]["Name"] = [[Editor]];
+G2L["1e"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["1e"]["AnchorPoint"] = Vector2.new(0.5, 0);
+G2L["1e"]["AutomaticCanvasSize"] = Enum.AutomaticSize.Y;
+G2L["1e"]["Size"] = UDim2.new(1, 0, 0.56, 0);
+G2L["1e"]["Position"] = UDim2.new(0.5, 0, 0, 0);
+G2L["1e"]["ScrollBarThickness"] = 8;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Editor.TextLabel
+G2L["1f"] = Instance.new("TextLabel", G2L["1e"]);
+G2L["1f"]["BorderSizePixel"] = 0;
+G2L["1f"]["TextSize"] = 15;
+G2L["1f"]["TextXAlignment"] = Enum.TextXAlignment.Right;
+G2L["1f"]["TextYAlignment"] = Enum.TextYAlignment.Top;
+G2L["1f"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["1f"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["1f"]["TextColor3"] = Color3.fromRGB(151, 151, 171);
+G2L["1f"]["BackgroundTransparency"] = 1;
+G2L["1f"]["Size"] = UDim2.new(0.06, 0, 1, 0);
+G2L["1f"]["Text"] = [[1
+2
+3
+4
+5]];
+G2L["1f"]["AutomaticSize"] = Enum.AutomaticSize.Y;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Editor.Highlight
+G2L["20"] = Instance.new("TextLabel", G2L["1e"]);
+G2L["20"]["BorderSizePixel"] = 0;
+G2L["20"]["TextSize"] = 15;
+G2L["20"]["TextXAlignment"] = Enum.TextXAlignment.Left;
+G2L["20"]["TextYAlignment"] = Enum.TextYAlignment.Top;
+G2L["20"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["20"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["20"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["20"]["BackgroundTransparency"] = 1;
+G2L["20"]["RichText"] = true;
+G2L["20"]["Size"] = UDim2.new(0.915, 0, 1, 0);
+G2L["20"]["Text"] = [[]];
+G2L["20"]["Name"] = [[Highlight]];
+G2L["20"]["Position"] = UDim2.new(0.075, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Editor.Input
+G2L["21"] = Instance.new("TextBox", G2L["1e"]);
+G2L["21"]["Name"] = [[Input]];
+G2L["21"]["TextXAlignment"] = Enum.TextXAlignment.Left;
+G2L["21"]["ZIndex"] = 2;
+G2L["21"]["BorderSizePixel"] = 0;
+G2L["21"]["TextTransparency"] = 1;
+G2L["21"]["TextSize"] = 15;
+G2L["21"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["21"]["TextYAlignment"] = Enum.TextYAlignment.Top;
+G2L["21"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["21"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["21"]["AutomaticSize"] = Enum.AutomaticSize.XY;
+G2L["21"]["MultiLine"] = true;
+G2L["21"]["ClearTextOnFocus"] = false;
+G2L["21"]["Size"] = UDim2.new(0.915, 0, 1, 0);
+G2L["21"]["Position"] = UDim2.new(0.075, 0, 0, 0);
+G2L["21"]["Text"] = [[def add(a, b):
+    return a + b
+
+for i in range(3):
+    print(f"{i} + 10 = {add(i, 10)}")]];
+G2L["21"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Editor.Input.Caret
+G2L["22"] = Instance.new("Frame", G2L["21"]);
+G2L["22"]["Visible"] = false;
+G2L["22"]["ZIndex"] = 5;
+G2L["22"]["BorderSizePixel"] = 0;
+G2L["22"]["BackgroundColor3"] = Color3.fromRGB(255, 255, 255);
+G2L["22"]["Size"] = UDim2.new(0.005, 0, 0, 16);
+G2L["22"]["Name"] = [[Caret]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Editor.Selection
+G2L["23"] = Instance.new("Folder", G2L["1e"]);
+G2L["23"]["Name"] = [[Selection]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame
+G2L["24"] = Instance.new("Frame", G2L["1c"]);
+G2L["24"]["BorderSizePixel"] = 0;
+G2L["24"]["BackgroundColor3"] = Color3.fromRGB(0, 27, 65);
+G2L["24"]["AnchorPoint"] = Vector2.new(0.5, 0);
+G2L["24"]["Size"] = UDim2.new(1, 0, 0.065, 0);
+G2L["24"]["Position"] = UDim2.new(0.5, 0, 0.56, 0);
+G2L["24"]["Name"] = [[OptionsFrame]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.Run
+G2L["25"] = Instance.new("TextButton", G2L["24"]);
+G2L["25"]["BorderSizePixel"] = 0;
+G2L["25"]["TextSize"] = 15;
+G2L["25"]["TextColor3"] = Color3.fromRGB(121, 231, 131);
+G2L["25"]["BackgroundColor3"] = Color3.fromRGB(0, 27, 65);
+G2L["25"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["25"]["Size"] = UDim2.new(0.12, 0, 1, 0);
+G2L["25"]["Text"] = [[Run]];
+G2L["25"]["Name"] = [[Run]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.Stop
+G2L["26"] = Instance.new("TextButton", G2L["24"]);
+G2L["26"]["BorderSizePixel"] = 0;
+G2L["26"]["TextSize"] = 15;
+G2L["26"]["TextColor3"] = Color3.fromRGB(255, 111, 111);
+G2L["26"]["BackgroundColor3"] = Color3.fromRGB(0, 27, 65);
+G2L["26"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["26"]["Size"] = UDim2.new(0.12, 0, 1, 0);
+G2L["26"]["Text"] = [[Stop]];
+G2L["26"]["Name"] = [[Stop]];
+G2L["26"]["Position"] = UDim2.new(0.12, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.Clear
+G2L["27"] = Instance.new("TextButton", G2L["24"]);
+G2L["27"]["BorderSizePixel"] = 0;
+G2L["27"]["TextSize"] = 15;
+G2L["27"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["27"]["BackgroundColor3"] = Color3.fromRGB(0, 27, 65);
+G2L["27"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["27"]["Size"] = UDim2.new(0.18, 0, 1, 0);
+G2L["27"]["Text"] = [[Clear code]];
+G2L["27"]["Name"] = [[Clear]];
+G2L["27"]["Position"] = UDim2.new(0.24, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.ClearOutput
+G2L["28"] = Instance.new("TextButton", G2L["24"]);
+G2L["28"]["BorderSizePixel"] = 0;
+G2L["28"]["TextSize"] = 15;
+G2L["28"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["28"]["BackgroundColor3"] = Color3.fromRGB(0, 27, 65);
+G2L["28"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["28"]["Size"] = UDim2.new(0.18, 0, 1, 0);
+G2L["28"]["Text"] = [[Clear output]];
+G2L["28"]["Name"] = [[ClearOutput]];
+G2L["28"]["Position"] = UDim2.new(0.42, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.TextLabel
+G2L["29"] = Instance.new("TextLabel", G2L["24"]);
+G2L["29"]["BorderSizePixel"] = 0;
+G2L["29"]["TextSize"] = 15;
+G2L["29"]["TextXAlignment"] = Enum.TextXAlignment.Right;
+G2L["29"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["29"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["29"]["TextColor3"] = Color3.fromRGB(151, 151, 171);
+G2L["29"]["BackgroundTransparency"] = 1;
+G2L["29"]["Size"] = UDim2.new(0.29, 0, 1, 0);
+G2L["29"]["Text"] = [[Ctrl+Enter to run]];
+G2L["29"]["Position"] = UDim2.new(0.7, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.TextLabel.UIPadding
+G2L["2a"] = Instance.new("UIPadding", G2L["29"]);
+G2L["2a"]["PaddingRight"] = UDim.new(0.04, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.UIListLayout
+G2L["2b"] = Instance.new("UIListLayout", G2L["24"]);
+G2L["2b"]["SortOrder"] = Enum.SortOrder.LayoutOrder;
+G2L["2b"]["FillDirection"] = Enum.FillDirection.Horizontal;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Output
+G2L["2c"] = Instance.new("ScrollingFrame", G2L["1c"]);
+G2L["2c"]["ScrollingDirection"] = Enum.ScrollingDirection.Y;
+G2L["2c"]["BorderSizePixel"] = 0;
+G2L["2c"]["CanvasSize"] = UDim2.new(0, 0, 0, 0);
+G2L["2c"]["Name"] = [[Output]];
+G2L["2c"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["2c"]["AnchorPoint"] = Vector2.new(0.5, 1);
+G2L["2c"]["AutomaticCanvasSize"] = Enum.AutomaticSize.Y;
+G2L["2c"]["Size"] = UDim2.new(1, 0, 0.375, 0);
+G2L["2c"]["Position"] = UDim2.new(0.5, 0, 1, 0);
+G2L["2c"]["ScrollBarThickness"] = 8;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Output.UIListLayout
+G2L["2d"] = Instance.new("UIListLayout", G2L["2c"]);
+G2L["2d"]["SortOrder"] = Enum.SortOrder.LayoutOrder;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Output.TextLabel
+G2L["2e"] = Instance.new("TextBox", G2L["2c"]);
+G2L["2e"]["Active"] = false;
+G2L["2e"]["Name"] = [[TextLabel]];
+G2L["2e"]["BorderSizePixel"] = 0;
+G2L["2e"]["TextEditable"] = false;
+G2L["2e"]["TextSize"] = 14;
+G2L["2e"]["TextColor3"] = Color3.fromRGB(0, 0, 0);
+G2L["2e"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["2e"]["RichText"] = true;
+G2L["2e"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["2e"]["AutomaticSize"] = Enum.AutomaticSize.Y;
+G2L["2e"]["Size"] = UDim2.new(0.97, 0, 0, 0);
+G2L["2e"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.ResizeRight
+G2L["2f"] = Instance.new("Frame", G2L["15"]);
+G2L["2f"]["Active"] = true;
+G2L["2f"]["ZIndex"] = 10;
+G2L["2f"]["BorderSizePixel"] = 0;
+G2L["2f"]["Size"] = UDim2.new(0.02, 0, 1, 0);
+G2L["2f"]["Position"] = UDim2.new(1, 0, 0, 0);
+G2L["2f"]["Name"] = [[ResizeRight]];
+G2L["2f"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.ResizeLeft
+G2L["30"] = Instance.new("Frame", G2L["15"]);
+G2L["30"]["Active"] = true;
+G2L["30"]["ZIndex"] = 10;
+G2L["30"]["BorderSizePixel"] = 0;
+G2L["30"]["AnchorPoint"] = Vector2.new(1, 0);
+G2L["30"]["Size"] = UDim2.new(0.02, 0, 1, 0);
+G2L["30"]["Name"] = [[ResizeLeft]];
+G2L["30"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.ResizeBottom
+G2L["31"] = Instance.new("Frame", G2L["15"]);
+G2L["31"]["Active"] = true;
+G2L["31"]["ZIndex"] = 10;
+G2L["31"]["BorderSizePixel"] = 0;
+G2L["31"]["Size"] = UDim2.new(1, 0, 0.03, 0);
+G2L["31"]["Position"] = UDim2.new(0, 0, 1, 0);
+G2L["31"]["Name"] = [[ResizeBottom]];
+G2L["31"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.ResizeCorner
+G2L["32"] = Instance.new("Frame", G2L["15"]);
+G2L["32"]["Active"] = true;
+G2L["32"]["ZIndex"] = 10;
+G2L["32"]["BorderSizePixel"] = 0;
+G2L["32"]["Size"] = UDim2.new(0.02, 0, 0.03, 0);
+G2L["32"]["Position"] = UDim2.new(1, 0, 1, 0);
+G2L["32"]["Name"] = [[ResizeCorner]];
+G2L["32"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.ResizeCornerLeft
+G2L["33"] = Instance.new("Frame", G2L["15"]);
+G2L["33"]["Active"] = true;
+G2L["33"]["ZIndex"] = 10;
+G2L["33"]["BorderSizePixel"] = 0;
+G2L["33"]["AnchorPoint"] = Vector2.new(1, 0);
+G2L["33"]["Size"] = UDim2.new(0.02, 0, 0.03, 0);
+G2L["33"]["Position"] = UDim2.new(0, 0, 1, 0);
+G2L["33"]["Name"] = [[ResizeCornerLeft]];
+G2L["33"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.TabBar
+G2L["34"] = Instance.new("Frame", G2L["15"]);
+G2L["34"]["BorderSizePixel"] = 0;
+G2L["34"]["Size"] = UDim2.new(1, 0, 0.06, 0);
+G2L["34"]["Position"] = UDim2.new(0, 0, 0.065, 0);
+G2L["34"]["Name"] = [[TabBar]];
+G2L["34"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.TabBar.TabTemplate
+G2L["35"] = Instance.new("Frame", G2L["34"]);
+G2L["35"]["Visible"] = false;
+G2L["35"]["BackgroundColor3"] = Color3.fromRGB(213, 209, 201);
+G2L["35"]["AnchorPoint"] = Vector2.new(0, 1);
+G2L["35"]["Size"] = UDim2.new(0.22, 0, 0.86, 0);
+G2L["35"]["BorderColor3"] = Color3.fromRGB(161, 161, 161);
+G2L["35"]["Name"] = [[TabTemplate]];
+
+
+-- StarterGui.PyRunner.MainFrame.TabBar.TabTemplate.Title
+G2L["36"] = Instance.new("TextButton", G2L["35"]);
+G2L["36"]["TextSize"] = 15;
+G2L["36"]["TextColor3"] = Color3.fromRGB(71, 71, 71);
+G2L["36"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["36"]["BackgroundTransparency"] = 1;
+G2L["36"]["Size"] = UDim2.new(0.72, 0, 1, 0);
+G2L["36"]["Text"] = [[PS 1]];
+G2L["36"]["Name"] = [[Title]];
+
+
+-- StarterGui.PyRunner.MainFrame.TabBar.TabTemplate.Close
+G2L["37"] = Instance.new("TextButton", G2L["35"]);
+G2L["37"]["TextSize"] = 15;
+G2L["37"]["TextColor3"] = Color3.fromRGB(71, 71, 71);
+G2L["37"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["37"]["BackgroundTransparency"] = 1;
+G2L["37"]["Size"] = UDim2.new(0.28, 0, 1, 0);
+G2L["37"]["Text"] = [[x]];
+G2L["37"]["Name"] = [[Close]];
+G2L["37"]["Position"] = UDim2.new(0.72, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.TabBar.NewTab
+G2L["38"] = Instance.new("TextButton", G2L["34"]);
+G2L["38"]["TextSize"] = 15;
+G2L["38"]["TextColor3"] = Color3.fromRGB(0, 0, 0);
+G2L["38"]["BackgroundColor3"] = Color3.fromRGB(213, 209, 201);
+G2L["38"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["38"]["AnchorPoint"] = Vector2.new(0, 1);
+G2L["38"]["Size"] = UDim2.new(0.05, 0, 0.86, 0);
+G2L["38"]["BorderColor3"] = Color3.fromRGB(161, 161, 161);
+G2L["38"]["Text"] = [[+]];
+G2L["38"]["Name"] = [[NewTab]];
+
+
+-- StarterGui.PyRunner.Reopen
+G2L["39"] = Instance.new("TextButton", G2L["1"]);
+G2L["39"]["BorderSizePixel"] = 0;
+G2L["39"]["TextSize"] = 15;
+G2L["39"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["39"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["39"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["39"]["AnchorPoint"] = Vector2.new(0, 0.8);
+G2L["39"]["Size"] = UDim2.new(0.05, 0, 0.05, 0);
+G2L["39"]["Text"] = [[PS>]];
+G2L["39"]["Name"] = [[Reopen]];
+G2L["39"]["Position"] = UDim2.new(0, 0, 0.8, 0);
+
+
+-- GitHub Module Loader
+
+local HttpService = game:GetService("HttpService")
+
+local ScriptURLs = {
+	[G2L["2"]] = RawClient,
+	[G2L["3"]] = RawTranslation,
+
+	[G2L["4"]] = RawAST,
+	[G2L["5"]] = RawLexer,
+	[G2L["6"]] = RawParser,
+	[G2L["7"]] = RawAnalyzer,
+	[G2L["8"]] = RawRuntime,
+	[G2L["9"]] = RawInterpreter,
+	[G2L["a"]] = RawTests,
+	[G2L["b"]] = RawNumbers,
+	[G2L["c"]] = RawCoroutines,
+	[G2L["d"]] = RawMatch,
+
+	[G2L["f"]] = RawMath,
+	[G2L["10"]] = RawRandom,
+	[G2L["11"]] = RawBuiltins,
+	[G2L["12"]] = RawString,
+	[G2L["13"]] = RawTime,
+	[G2L["14"]] = RawFunctools,
+}
+
+local ModuleCache = {}
+local ModuleLoading = {}
+
+local function Download(URL)
+	local Success, Result = pcall(function()
+		return HttpService:GetAsync(URL)
+	end)
+
+	if not Success then
+		error("GitHub download failed: " .. tostring(Result), 2)
+	end
+
+	return Result
+end
+
+local function require(Module)
+	if not ScriptURLs[Module] then
+		return require(Module)
+	end
+
+	if ModuleCache[Module] ~= nil then
+		return ModuleCache[Module]
+	end
+
+	if ModuleLoading[Module] then
+		error("Circular module dependency: " .. Module.Name, 2)
+	end
+
+	ModuleLoading[Module] = true
+
+	local Source = Download(ScriptURLs[Module])
+	local Closure, CompileError = loadstring(Source, Module.Name)
+
+	if not Closure then
+		ModuleLoading[Module] = nil
+		error("Failed to compile " .. Module.Name .. ": " .. tostring(CompileError), 2)
+	end
+
+	local Environment = setmetatable({
+		script = Module,
+		require = require,
+	}, {
+		__index = getfenv(0),
+	})
+
+	setfenv(Closure, Environment)
+
+	local Success, Result = pcall(Closure)
+
+	ModuleLoading[Module] = nil
+
+	if not Success then
+		error("Module " .. Module.Name .. " failed: " .. tostring(Result), 2)
+	end
+
+	ModuleCache[Module] = Result
+
+	return Result
+end
+
+-- Load the client from GitHub.
+local ClientSource = Download(RawClient)
+local ClientClosure, ClientError = loadstring(ClientSource, "Client")
+
+if not ClientClosure then
+	error("Client compilation failed: " .. tostring(ClientError))
+end
+
+local ClientEnvironment = setmetatable({
+	script = G2L["2"],
+	require = require,
+}, {
+	__index = getfenv(0),
+})
+
+setfenv(ClientClosure, ClientEnvironment)
+
+local Success, ErrorMessage = pcall(ClientClosure)
+
+if not Success then
+	error("Client failed: " .. tostring(ErrorMessage))
+end
+
+return G2L["1"], require
