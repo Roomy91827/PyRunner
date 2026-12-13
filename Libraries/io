@@ -1,0 +1,116 @@
+-- io: an in-memory text file, io.StringIO. Roblox scripts have no filesystem, so there is no open().
+-- Positions count characters, as in Python. `env` comes from the interpreter.
+return function(env)
+	local py, fail = env.py, env.fail
+	local StringIO = env.newClass("StringIO")
+	local files = setmetatable({}, { __mode = "k" })
+
+	local function length(text)
+		return utf8.len(text) or #text
+	end
+	local function byteAt(text, position) -- byte index where character `position` (from 0) starts
+		return utf8.offset(text, position + 1) or #text + 1
+	end
+
+	local function contents(file)
+		if #file.parts > 1 then file.parts = { table.concat(file.parts) } end
+		return file.parts[1] or ""
+	end
+
+	local function open(self)
+		local file = files[self]
+		if not file or file.closed then fail("ValueError: I/O operation on closed file") end
+		return file
+	end
+
+	local function define(name, implementation)
+		StringIO.attrs[name] = env.method(function(args, kw)
+			if next(kw) then fail("TypeError: " .. name .. "() takes no keyword arguments") end
+			return implementation(args[1], args[2], args)
+		end)
+	end
+
+	local function integer(value)
+		return env.Numbers.toNumber(value)
+	end
+
+	define("__init__", function(self, initial)
+		initial = if initial == nil then "" else initial
+		if type(initial) ~= "string" then fail("TypeError: initial_value must be str or None, not " .. env.typeName(initial)) end
+		local size = length(initial)
+		files[self] = { parts = { initial }, size = size, position = 0, closed = false }
+	end)
+
+	define("write", function(self, text)
+		local file = open(self)
+		if type(text) ~= "string" then fail("TypeError: string argument expected, got '" .. env.typeName(text) .. "'") end
+		local count = length(text)
+		if count == 0 then return 0 end
+		if math.max(file.size, file.position + count) > env.maxText then fail("MemoryError: result is too large", true) end
+		if file.position == file.size then
+			table.insert(file.parts, text)
+		else
+			local old = contents(file)
+			local head = if file.position > file.size
+				then old .. string.rep("\0", file.position - file.size)
+				else string.sub(old, 1, byteAt(old, file.position) - 1)
+			local tail = if file.position + count < file.size then string.sub(old, byteAt(old, file.position + count)) else ""
+			file.parts = { head .. text .. tail }
+		end
+		file.position += count
+		file.size = math.max(file.size, file.position)
+		return count
+	end)
+
+	define("read", function(self, limit)
+		local file = open(self)
+		local available = math.max(0, file.size - file.position)
+		local count = if limit == nil then available else integer(limit)
+		if count < 0 or count > available then count = available end
+		if count == 0 then return "" end
+		local text = contents(file)
+		local result = string.sub(text, byteAt(text, file.position), byteAt(text, file.position + count) - 1)
+		file.position += count
+		return result
+	end)
+
+	define("getvalue", function(self)
+		return contents(open(self))
+	end)
+	define("tell", function(self)
+		return open(self).position
+	end)
+	define("seek", function(self, position)
+		local file = open(self)
+		position = integer(position)
+		if position < 0 then fail("ValueError: Negative seek position " .. position) end
+		file.position = position
+		return position
+	end)
+	define("truncate", function(self, size)
+		local file = open(self)
+		size = if size == nil then file.position else integer(size)
+		if size < 0 then fail("ValueError: Negative size value " .. size) end
+		if size < file.size then
+			local text = contents(file)
+			file.parts = { string.sub(text, 1, byteAt(text, size) - 1) }
+			file.size = size
+		end
+		return size
+	end)
+	define("close", function(self)
+		local file = files[self]
+		if file then file.closed, file.parts = true, {} end
+	end)
+	define("__enter__", function(self)
+		open(self)
+		return self
+	end)
+	define("__exit__", function(self)
+		local file = files[self]
+		if file then file.closed, file.parts = true, {} end
+		return false
+	end)
+
+	return { StringIO = StringIO }
+end
