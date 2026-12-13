@@ -811,6 +811,21 @@ local function newState(options)
 		return value
 	end
 
+	-- Connections and threads started by user code, so Kill() can end them.
+	S.resources = {}
+	local function keep(...)
+		local first = ...
+		local kind = typeof(first)
+		if kind == "RBXScriptConnection" or kind == "thread" then
+			table.insert(S.resources, first)
+			-- Started by a callback that outlived a Kill(): end it straight away.
+			if S.killed then
+				if kind == "thread" then pcall(task.cancel, first) else first:Disconnect() end
+			end
+		end
+		return ...
+	end
+
 	------------------------------------------------------------ calls and scopes
 	function call(fn, args, kw)
 		if type(fn) == "table" and rawget(fn, "__isclass") then
@@ -859,7 +874,7 @@ local function newState(options)
 			return model.convert(args[1], fn == builtins.int)
 		end
 		if info[fn] then return info[fn](args, kw) end
-		if keywordBuiltins[fn] then return fn(args, kw) end
+		if keywordBuiltins[fn] then return keep(fn(args, kw)) end
 		if (fn == builtins.list or fn == builtins.tuple) and args.n == 1 then args[1] = iterable(args[1]) end -- list(obj) for classes with __iter__
 		if next(kw) then
 			local signature = signatures[fn]
@@ -876,7 +891,7 @@ local function newState(options)
 				args.n = math.max(args.n, found)
 			end
 		end
-		return fn(table.unpack(args, 1, args.n))
+		return keep(fn(table.unpack(args, 1, args.n)))
 	end
 
 	------------------------------------------------------------ exceptions and super()
@@ -3692,7 +3707,23 @@ function Interpreter.start(source, options)
 	local handle = {}
 	function handle:Stop() S.stopped = true end
 
-	task.spawn(function()
+	local main
+
+	-- Stop(), then also disconnect every connection and cancel every thread the program made.
+	function handle:Kill()
+		S.stopped, S.killed = true, true
+		if main and coroutine.status(main) == "suspended" then pcall(task.cancel, main) end
+		for _, item in S.resources do
+			if typeof(item) == "RBXScriptConnection" then
+				item:Disconnect()
+			elseif coroutine.status(item) == "suspended" then
+				pcall(task.cancel, item)
+			end
+		end
+		table.clear(S.resources)
+	end
+
+	main = task.spawn(function()
 		local ok, problem = pcall(function()
 			if #source > MAX_TEXT then AST.fail("SyntaxError", "source is too large", 1, 1) end
 			local module = Parser.parse(Lexer.tokenize(source))
