@@ -1,0 +1,479 @@
+-- Suggestions while typing. Words come from the script being edited and from the
+-- interpreter's own modules, so there are no word lists to keep up to date.
+-- Up/Down choose, Tab or a click accepts.
+
+local UserInputService = game:GetService("UserInputService")
+
+local Folding = require(script.Parent:WaitForChild("Folding"))
+local Modules = script.Parent:WaitForChild("TranslationModule")
+local Lexer = require(Modules:WaitForChild("Lexer"))
+local Interpreter = require(Modules:WaitForChild("Interpreter"))
+local RobloxMembers = require(script.Parent:WaitForChild("RobloxMembers"))
+
+local MAX_ROWS = 8
+local SELECTED = Color3.fromRGB(42, 88, 160)
+local BACKGROUND = Color3.fromRGB(37, 37, 42)
+local SCROLLBAR = Color3.fromRGB(80, 145, 255)
+local BAR_WIDTH = 6
+local BAR_IMAGE = "rbxasset://textures/ui/Scroll/scroll-middle.png" -- solid, so it tints cleanly
+
+local Autocomplete = {}
+
+----------------------------------------------------------------
+-- WHAT TO SUGGEST
+----------------------------------------------------------------
+
+local Builtins, Libraries
+local Members = {} -- module name -> list of names
+
+local function load()
+	if not Builtins then
+		Builtins, Libraries = {}, {}
+		for Name in Interpreter.globals() do
+			table.insert(Builtins, Name)
+		end
+		for Name in Interpreter.libraries() do
+			table.insert(Libraries, Name)
+		end
+	end
+end
+
+local function membersOf(Module)
+	if not Members[Module] then
+		local Ok, List = pcall(Interpreter.members, Module)
+		Members[Module] = if Ok then List else {}
+	end
+	return Members[Module]
+end
+
+-- Is the end of this line inside a string or a comment?
+local function inStringOrComment(Line)
+	local Quote = nil
+	local Index = 1
+
+	while Index <= #Line do
+		local Char = string.sub(Line, Index, Index)
+		if Quote then
+			if Char == "\\" then
+				Index += 1
+			elseif Char == Quote then
+				Quote = nil
+			end
+		elseif Char == "#" then
+			return true
+		elseif Char == '"' or Char == "'" then
+			Quote = Char
+		end
+		Index += 1
+	end
+
+	return Quote ~= nil
+end
+
+local function withoutText(Source)
+	Source = string.gsub(Source, '""".-"""', " ")
+	Source = string.gsub(Source, "'''.-'''", " ")
+	Source = string.gsub(Source, '"[^"\n]*"', " ")
+	Source = string.gsub(Source, "'[^'\n]*'", " ")
+	return (string.gsub(Source, "#[^\n]*", ""))
+end
+
+-- Returns the word being typed and the matching suggestions.
+function Autocomplete.suggest(Text, Cursor)
+	load()
+
+	local Before = string.sub(Text, 1, Cursor - 1)
+	local Line = string.match(Before, "[^\n]*$")
+	local Prefix = string.match(Line, "[%a_][%w_]*$") or ""
+	local Head = string.sub(Line, 1, #Line - #Prefix)
+
+	if inStringOrComment(Line) or string.match(Head, "%d$") or string.match(Head, "%f[%w_]%d+%.$") then
+		return Prefix, {}
+	end
+
+	-- The script without the word being typed, so it does not suggest itself.
+	local Source = withoutText(Folding.expand(string.sub(Before, 1, #Before - #Prefix) .. " " .. string.sub(Text, Cursor)))
+
+	local Imported = {} -- name used in the script -> module
+	for Statement in string.gmatch(Source, "%f[%w_]import[ \t]+([^\n;]+)") do
+		for Part in string.gmatch(Statement, "[^,]+") do
+			local Module, Alias = string.match(Part, "^%s*([%a_][%w_]*)%s+as%s+([%a_][%w_]*)")
+			Module = Module or string.match(Part, "^%s*([%a_][%w_]*)")
+			if Module and table.find(Libraries, Module) then
+				Imported[Alias or Module] = Module
+			end
+		end
+	end
+
+	local Sources = {} -- lists of names, best first
+	local NeedsPrefix = false
+	local From = string.match(Head, "^%s*from%s+([%a_][%w_]*)%s+import%s+[%w_, %(]*$")
+
+	if From then
+		Sources = { membersOf(From) }
+	elseif string.match(Head, "^%s*from%s+$") or string.match(Head, "^%s*import%s+[%w_, ]*$") then
+		Sources = { Libraries }
+	elseif string.match(Head, "%.$") then
+		local Object = string.match(Head, "([%a_][%w_]*)%.$")
+
+		local Above = Folding.expand(string.sub(Before, 1, #Before - #Line))
+		Above = string.gsub(Above, "[ \t]+#[^\n\"']*", "")
+		local Roblox = not (Object and Imported[Object]) and RobloxMembers.lists(Head, Above)
+
+		if Object and Imported[Object] then
+			Sources = { membersOf(Imported[Object]) }
+		elseif Roblox then
+			Sources = Roblox
+		else
+			local Attributes = {}
+			local Pattern = if Object == "self" then "self%.([%a_][%w_]*)" else "%.([%a_][%w_]*)"
+			for Name in string.gmatch(Source, Pattern) do
+				table.insert(Attributes, Name)
+			end
+			if Object == "self" then
+				for Name in string.gmatch(Source, "%f[%w_]def[ \t]+([%a_][%w_]*)%s*%(%s*self") do
+					table.insert(Attributes, Name)
+				end
+			end
+			Sources = { Attributes }
+		end
+	else
+		NeedsPrefix = true
+
+		local Names, Keywords = {}, {}
+		for Name in string.gmatch(Source, "%f[%w_][%a_][%w_]*") do
+			if not Lexer.KEYWORDS[Name] then
+				table.insert(Names, Name)
+			end
+		end
+		for Name in Lexer.KEYWORDS do
+			table.insert(Keywords, Name)
+		end
+		Sources = { Names, Keywords, Builtins }
+	end
+
+	if NeedsPrefix and Prefix == "" then
+		return Prefix, {}
+	end
+
+	local Found, Seen = {}, {}
+	local Lower = string.lower(Prefix)
+
+	for _, List in Sources do
+		local Matches = {}
+		for _, Name in List do
+			if not Seen[Name] and Name ~= Prefix
+				and string.sub(string.lower(Name), 1, #Lower) == Lower
+				and (string.sub(Name, 1, 2) ~= "__" or string.sub(Prefix, 1, 1) == "_") then
+				Seen[Name] = true
+				table.insert(Matches, Name)
+			end
+		end
+		table.sort(Matches)
+		table.move(Matches, 1, #Matches, #Found + 1, Found)
+	end
+
+	return Prefix, Found
+end
+
+----------------------------------------------------------------
+-- THE POPUP (one per editor)
+----------------------------------------------------------------
+
+function Autocomplete.attach(Frame, Input, Caret)
+	local Popup = Instance.new("ScrollingFrame")
+	Popup.Name = "Suggestions"
+	Popup.Active = true
+	Popup.ScrollingDirection = Enum.ScrollingDirection.Y
+	Popup.ScrollBarThickness = BAR_WIDTH
+	Popup.ScrollBarImageColor3 = SCROLLBAR
+	Popup.TopImage, Popup.MidImage, Popup.BottomImage = BAR_IMAGE, BAR_IMAGE, BAR_IMAGE
+	Popup.BackgroundColor3 = BACKGROUND
+	Popup.BorderColor3 = Color3.fromRGB(80, 80, 90)
+	Popup.ZIndex = 20
+	Popup.Visible = false
+	Popup.Parent = Frame.Parent
+
+	local Rows = {}
+	local Items, Prefix, Index, Anchor = {}, "", 1, 0
+	local Held = false -- the mouse or a finger is down on the list
+	local Drawing, Expected = false, 0 -- tells our own scrolling from the user's
+	local LastText = Input.Text
+	local Object = {}
+
+	local function hide()
+		Popup.Visible = false
+	end
+
+	local accept
+
+	local function isPress(Event)
+		return Event.UserInputType == Enum.UserInputType.MouseButton1 or Event.UserInputType == Enum.UserInputType.Touch
+	end
+
+	local function overPopup(Event)
+		local At = Vector2.new(Event.Position.X, Event.Position.Y) - Popup.AbsolutePosition
+		return At.X >= 0 and At.Y >= 0 and At.X <= Popup.AbsoluteSize.X and At.Y <= Popup.AbsoluteSize.Y
+	end
+
+	-- Follow scrolls the list so the highlighted row is in view.
+	local function draw(Follow)
+		Drawing = true
+		local Height = Input.TextSize + 4
+		local Count = math.min(#Items, MAX_ROWS)
+		local Longest = 8
+
+		for Slot = 1, math.max(#Items, #Rows) do
+			local Row = Rows[Slot]
+
+			if not Row then
+				Row = Instance.new("TextButton")
+				Row.Name = "Suggestion" .. Slot
+				Row.AutoButtonColor = false
+				Row.BorderSizePixel = 0
+				Row.BackgroundColor3 = SELECTED
+				Row.TextColor3 = Color3.fromRGB(230, 230, 235)
+				Row.Font = Enum.Font.Code
+				Row.TextXAlignment = Enum.TextXAlignment.Left
+				Row.ZIndex = 21
+				Row.Parent = Popup
+				-- Activated, not InputBegan, so that dragging to scroll picks nothing.
+				Row.Activated:Connect(function()
+					accept(Items[Slot], Input.Text, Anchor, 0)
+				end)
+				Rows[Slot] = Row
+			end
+
+			local Name = Items[Slot]
+			Row.Visible = Name ~= nil
+
+			if Name then
+				Row.Text = " " .. Name
+				Row.TextSize = Input.TextSize
+				Row.BackgroundTransparency = if Slot == Index then 0 else 1
+				Row.Position = UDim2.fromOffset(0, (Slot - 1) * Height)
+				Row.Size = UDim2.new(1, -BAR_WIDTH, 0, Height)
+			end
+		end
+
+		for _, Name in Items do
+			Longest = math.max(Longest, #Name)
+		end
+
+		local Width = math.ceil((Longest + 3) * Input.TextSize * 0.55) + BAR_WIDTH
+		local Total = Count * Height
+		local Area = Frame.Parent
+		local At = Caret.AbsolutePosition - Area.AbsolutePosition
+		local X = math.clamp(At.X, 0, math.max(Area.AbsoluteSize.X - Width, 0))
+		local Y = At.Y + Input.TextSize + 2
+
+		if Y + Total > Area.AbsoluteSize.Y then
+			Y = At.Y - Total - 2 -- no room below: show it above the line
+		end
+
+		Popup.Position = UDim2.fromOffset(X, Y)
+		Popup.Size = UDim2.fromOffset(Width, Total)
+		Popup.CanvasSize = UDim2.fromOffset(0, #Items * Height)
+		Popup.Visible = true
+
+		if Follow then
+			local Scroll = Popup.CanvasPosition.Y
+			local RowTop = (Index - 1) * Height
+			Popup.CanvasPosition = Vector2.new(0, math.clamp(Scroll, math.max(RowTop + Height - Total, 0), RowTop))
+		end
+		Expected = Popup.CanvasPosition.Y
+		Drawing = false
+	end
+
+	-- Replaces the typed part with Name. Extra is how many characters after the
+	-- cursor to remove (the tab that the Tab key typed).
+	function accept(Name, Text, Cursor, Extra)
+		if not Name then
+			return
+		end
+
+		local Start = Cursor - #Prefix
+		local Result = string.sub(Text, 1, Start - 1) .. Name .. string.sub(Text, Cursor + Extra)
+
+		hide()
+		LastText = Result
+		Input.Text = Result
+
+		task.defer(function()
+			Input:CaptureFocus()
+			Input.CursorPosition = Start + #Name
+		end)
+	end
+
+	-- Called with text that has a tab in it. True when the tab accepted a suggestion.
+	function Object.tryTab()
+		if not Popup.Visible then
+			return false
+		end
+
+		local Text = Input.Text
+		local Tab = string.find(Text, "\t", 1, true)
+
+		if not Tab or Tab ~= Anchor then
+			return false
+		end
+
+		accept(Items[Index], Text, Tab, 1)
+		return true
+	end
+
+	local function update()
+		local Cursor = Input.CursorPosition
+
+		if Cursor < 1 or not Input:IsFocused() or not Frame.Visible then
+			hide()
+			return
+		end
+
+		Prefix, Items = Autocomplete.suggest(Input.Text, Cursor)
+		Anchor, Index = Cursor, 1
+
+		if #Items == 0 then
+			hide()
+		else
+			draw(true)
+		end
+	end
+
+	-- The highlight travels with the scrollbar: first row at the top, last at the
+	-- bottom. It is always inside the visible rows.
+	local function scrolled()
+		local Scroll = Popup.CanvasPosition.Y
+		if Drawing or not Popup.Visible or math.abs(Scroll - Expected) < 1 then
+			return
+		end
+		Expected = Scroll
+
+		local Range = Popup.CanvasSize.Y.Offset - Popup.Size.Y.Offset
+		if Range <= 0 then
+			return
+		end
+
+		local New = 1 + math.round(math.clamp(Scroll / Range, 0, 1) * (#Items - 1))
+		if New ~= Index then
+			if Rows[Index] then
+				Rows[Index].BackgroundTransparency = 1
+			end
+			Index = New
+			Rows[Index].BackgroundTransparency = 0
+		end
+	end
+
+	local Connections = {
+		Popup:GetPropertyChangedSignal("CanvasPosition"):Connect(scrolled),
+
+		-- Opens only for typing: one character added, or removed while open.
+		Input:GetPropertyChangedSignal("Text"):Connect(function()
+			local Text = Input.Text
+
+			if string.find(Text, "\t", 1, true) then
+				return
+			end
+
+			local Change = #Text - #LastText
+			LastText = Text
+
+			if Change == 1 or (Change == -1 and Popup.Visible) then
+				task.defer(update)
+			elseif Change ~= 0 then
+				hide()
+			end
+		end),
+
+		-- Moving the caret somewhere else closes the list.
+		Input:GetPropertyChangedSignal("CursorPosition"):Connect(function()
+			task.delay(0.05, function()
+				if Popup.Visible and Input:IsFocused() and Input.CursorPosition ~= Anchor then
+					hide()
+				end
+			end)
+		end),
+
+		Input.FocusLost:Connect(function(_, Cause)
+			-- Pressing on the list or its scrollbar must not close it.
+			if Cause and isPress(Cause) and overPopup(Cause) then
+				return
+			end
+			task.delay(0.2, function()
+				if not Input:IsFocused() and not Held then
+					hide()
+				end
+			end)
+		end),
+
+		-- Hand the keyboard back to the editor after scrolling.
+		UserInputService.InputEnded:Connect(function(Event)
+			if not Held or not isPress(Event) then
+				return
+			end
+			Held = false
+			task.delay(0.05, function()
+				if Popup.Visible and not Input:IsFocused() then
+					Input:CaptureFocus()
+					Input.CursorPosition = Anchor
+				end
+			end)
+		end),
+
+		UserInputService.InputBegan:Connect(function(Event)
+			if Popup.Visible and isPress(Event) then
+				Held = overPopup(Event)
+				if not Held and not Input:IsFocused() then
+					hide()
+				end
+				return
+			end
+			if not Popup.Visible or not Input:IsFocused() then
+				return
+			end
+
+			-- Tab usually types a tab, which tryTab handles. If none arrives, accept here.
+			if Event.KeyCode == Enum.KeyCode.Tab then
+				task.delay(0.05, function()
+					if Popup.Visible and not string.find(Input.Text, "\t", 1, true) then
+						accept(Items[Index], Input.Text, Anchor, 0)
+					end
+				end)
+				return
+			end
+
+			local Step = if Event.KeyCode == Enum.KeyCode.Down then 1 elseif Event.KeyCode == Enum.KeyCode.Up then -1 else 0
+
+			if Step == 0 then
+				return
+			end
+
+			Index = (Index - 1 + Step) % #Items + 1
+			draw(true)
+
+			-- The text box also moves its caret on these keys, so put it back.
+			local Keep = Anchor
+			task.defer(function()
+				Input.CursorPosition = Keep
+			end)
+		end),
+
+		Frame:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
+			if Popup.Visible then
+				draw(false)
+			end
+		end),
+		Frame:GetPropertyChangedSignal("Visible"):Connect(hide),
+	}
+
+	function Object.destroy()
+		for _, Connection in Connections do
+			Connection:Disconnect()
+		end
+		Popup:Destroy()
+	end
+
+	return Object
+end
+
+return Autocomplete
