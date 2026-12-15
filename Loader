@@ -23,18 +23,18 @@ local RawIo = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/
 local RawCollections = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Libraries/collections"
 
 local RawFolding = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Folding"
-local RawCodeEditor = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/CodeEditor"
+local RawCodeEditor = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/CodeEditor"\n\n
+local RawLuauGenerator = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Core/LuauGenerator"
+local RawPreviewBuiltins = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Core/PreviewBuiltins"
+local RawIt = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Libraries/itertools"
+
+local RawHighlighter = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Highlighter"
+local RawAutocomplete = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Autocomplete"
+local RawRobloxMembers = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/RobloxMembers"
+local RawLuauPreview = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/LuauPreview"
+
 
 -- PYRUNNER
-
---[=[
- d888b  db    db d888888b      .d888b.      db      db    db  .d8b.  
-88' Y8b 88    88   `88'        VP  `8D      88      88    88 d8' `8b 
-88      88    88    88            odD'      88      88    88 88ooo88 
-88  ooo 88    88    88          .88'        88      88    88 88~~~88 
-88. ~8~ 88b  d88   .88.        j88.         88booo. 88b  d88 88   88    @uniquadev
- Y888P  ~Y8888P' Y888888P      888888D      Y88888P ~Y8888P' YP   YP  CONVERTER 
-]=]
 
 -- Instances: 78 | Scripts: 1 | Modules: 29 | Tags: 0
 local G2L = {};
@@ -738,6 +738,51 @@ G2L["4d"]["Name"] = [[RobloxMembers]];
 -- StarterGui.PyRunner.LuauPreview
 G2L["4e"] = Instance.new("ModuleScript", G2L["1"]);
 G2L["4e"]["Name"] = [[LuauPreview]];
+
+
+-- Every downloadable ModuleScript in the generated hierarchy.
+-- Modules not listed here fall back to Roblox's native require().
+local RobloxRequire = require
+
+local ScriptURLs = {
+    -- Root modules
+    [G2L["2"]] = RawClient,
+
+    -- TranslationModule
+    [G2L["3"]] = RawTranslation,
+    [G2L["4"]] = RawAST,
+    [G2L["5"]] = RawLexer,
+    [G2L["6"]] = RawParser,
+    [G2L["7"]] = RawAnalyzer,
+    [G2L["8"]] = RawRuntime,
+    [G2L["9"]] = RawInterpreter,
+    [G2L["a"]] = RawTests,
+    [G2L["b"]] = RawNumbers,
+    [G2L["c"]] = RawCoroutines,
+    [G2L["d"]] = RawMatch,
+    [G2L["19"]] = RawLuauGenerator,
+    [G2L["1a"]] = RawPreviewBuiltins,
+
+    -- TranslationModule.PythonLibraries
+    [G2L["f"]] = RawMath,
+    [G2L["10"]] = RawRandom,
+    [G2L["11"]] = RawBuiltins,
+    [G2L["12"]] = RawString,
+    [G2L["13"]] = RawTime,
+    [G2L["14"]] = RawFunctools,
+    [G2L["15"]] = RawJson,
+    [G2L["16"]] = RawIo,
+    [G2L["17"]] = RawCollections,
+    [G2L["18"]] = RawIt,
+
+    -- Root UI modules
+    [G2L["1b"]] = RawFolding,
+    [G2L["1c"]] = RawCodeEditor,
+    [G2L["1d"]] = RawHighlighter,
+    [G2L["4c"]] = RawAutocomplete,
+    [G2L["4d"]] = RawRobloxMembers,
+    [G2L["4e"]] = RawLuauPreview,
+}
 
 local ModuleCache = {}
 local ModuleLoaded = {}
