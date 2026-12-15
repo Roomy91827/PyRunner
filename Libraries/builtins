@@ -139,6 +139,20 @@ function _.str(value)
 	return Runtime.represent(value, {}, false)
 end
 
+-- repr(): like str(), but text is quoted. Used by the Luau preview for f"{value=}".
+function _.repr(value)
+	if value == nil then
+		return "None"
+	end
+	if type(value) == "function" then
+		local name = _.__typenames[value]
+		if name then
+			return "<class '" .. name .. "'>"
+		end
+	end
+	return Runtime.represent(value, {}, true)
+end
+
 local function getValues(...)
 	local Arguments = {...}
 
