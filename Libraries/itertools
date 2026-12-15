@@ -1,0 +1,530 @@
+-- itertools: every function of Python's itertools module. All of them are lazy, like Python's.
+-- `env` comes from the interpreter. Iterators return the next item in stored form, or nil at the end.
+return function(env)
+	local py, fail = env.py, env.fail
+	local module = {}
+
+	-- Positional and keyword arguments by position. `names[i] == false` marks a positional-only one.
+	local function bind(name, args, kw, required, names, positional)
+		positional = positional or #names
+		if args.n > positional then
+			fail("TypeError: " .. name .. "() takes at most " .. positional .. " positional arguments (" .. args.n .. " given)")
+		end
+		local values, given = {}, {}
+		for i = 1, args.n do values[i], given[i] = args[i], true end
+		for _, key in env.keywordNames(kw) do
+			local index = table.find(names, key)
+			if not index then fail("TypeError: " .. name .. "() got an unexpected keyword argument '" .. key .. "'") end
+			if given[index] then fail("TypeError: " .. name .. "() got multiple values for argument '" .. key .. "'") end
+			values[index], given[index] = py.load(kw[key]), true
+		end
+		for i = 1, required do
+			if not given[i] then fail("TypeError: " .. name .. "() missing required argument (pos " .. i .. ")") end
+		end
+		return values, given
+	end
+
+	local function integer(value)
+		if type(value) == "boolean" then return if value then 1 else 0 end
+		if not env.Numbers.isNumeric(value) or env.Numbers.isFloat(value) then
+			fail("TypeError: '" .. env.typeName(value) .. "' object cannot be interpreted as an integer")
+		end
+		local n = env.Numbers.toNumber(value)
+		if type(n) ~= "number" then fail("OverflowError: integer is too large") end
+		return n
+	end
+
+	local function sized(n)
+		if n > env.maxItems then fail("MemoryError: result is too large") end
+	end
+
+	-- An iterator that stays exhausted once `produce` has returned nil.
+	local function iterator(name, produce)
+		local done = false
+		local function nextItem()
+			if done then return nil end
+			env.tick()
+			local item = produce()
+			if item == nil then done = true end
+			return item
+		end
+		local address = string.match(tostring(nextItem), "0x(%x+)") or "0"
+		py.iteratorReprs[nextItem] = function()
+			return "<itertools." .. name .. " object at 0x" .. address .. ">"
+		end
+		return env.iterator(nextItem, "itertools." .. name)
+	end
+
+	local function define(name, constructor)
+		module[name] = env.keyword(constructor)
+		env.name(module[name], name)
+		py.typeNames[module[name]] = "itertools." .. name
+		return module[name]
+	end
+
+	local function tuple(list)
+		return py.newTuple(table.move(list, 1, #list, 1, {}))
+	end
+
+	---------------------------------------------------------------- infinite
+	define("count", function(args, kw)
+		local v, given = bind("count", args, kw, 0, { "start", "step" })
+		local current = if given[1] then v[1] else 0
+		local step = if given[2] then v[2] else 1
+		for _, x in { current, step } do
+			if not (env.Numbers.isNumeric(x) or type(x) == "boolean") then fail("TypeError: a number is required") end
+		end
+		local result = iterator("count", function()
+			local value = current
+			current = env.binary("+", current, step)
+			return py.store(value)
+		end)
+		-- Python leaves the step out only when it is the integer 1.
+		local plain = not env.Numbers.isFloat(step) and env.Numbers.toNumber(step) == 1
+		py.iteratorReprs[result] = function()
+			return "count(" .. env.repr(current) .. (if plain then "" else ", " .. env.repr(step)) .. ")"
+		end
+		return result
+	end)
+
+	define("cycle", function(args, kw)
+		local v = bind("cycle", args, kw, 1, { false })
+		local source = env.iter(v[1])
+		local saved, index, replaying = {}, 0, false
+		return iterator("cycle", function()
+			if not replaying then
+				local item = env.advance(source)
+				if item ~= nil then
+					table.insert(saved, item)
+					sized(#saved)
+					return item
+				end
+				replaying = true
+			end
+			if #saved == 0 then return nil end
+			index = index % #saved + 1
+			return saved[index]
+		end)
+	end)
+
+	define("repeat", function(args, kw)
+		local v, given = bind("repeat", args, kw, 1, { "object", "times" })
+		local value = py.store(v[1])
+		local left = if given[2] then math.max(integer(v[2]), 0) else math.huge
+		local result = iterator("repeat", function()
+			if left <= 0 then return nil end
+			left -= 1
+			return value
+		end)
+		py.iteratorReprs[result] = function()
+			local times = if left == math.huge then "" else ", " .. env.repr(left)
+			return "repeat(" .. env.repr(py.load(value)) .. times .. ")"
+		end
+		return result
+	end)
+
+	---------------------------------------------------------------- finite
+	define("accumulate", function(args, kw)
+		local v = bind("accumulate", args, kw, 1, { "iterable", "func", "initial" }, 2)
+		local source, func = env.iter(v[1]), v[2]
+		local total, started, initial = nil, false, v[3]
+		return iterator("accumulate", function()
+			if not started and initial ~= nil then
+				total, started = initial, true
+				return py.store(total)
+			end
+			local item = env.advance(source)
+			if item == nil then return nil end
+			if not started then
+				total, started = py.load(item), true
+			elseif func == nil then
+				total = env.binary("+", total, py.load(item))
+			else
+				total = env.apply(func, total, py.load(item))
+			end
+			return py.store(total)
+		end)
+	end)
+
+	define("batched", function(args, kw)
+		local v = bind("batched", args, kw, 2, { "iterable", "n", "strict" }, 2)
+		local size, strict = integer(v[2]), py.truthy(v[3])
+		if size < 1 then fail("ValueError: n must be at least one") end
+		local source, finished = env.iter(v[1]), false
+		return iterator("batched", function()
+			if finished then return nil end
+			local batch = {}
+			while #batch < size do
+				local item = env.advance(source)
+				if item == nil then
+					finished = true
+					break
+				end
+				table.insert(batch, item)
+				sized(#batch)
+				env.tick()
+			end
+			if #batch == 0 then return nil end
+			if strict and #batch < size then fail("ValueError: batched(): incomplete batch") end
+			return py.newTuple(batch)
+		end)
+	end)
+
+	-- chain(*iterables) and chain.from_iterable(iterable): `nextSource` gives the next iterable.
+	local function chained(nextSource)
+		local current = nil
+		return iterator("chain", function()
+			while true do
+				if current == nil then
+					local source = nextSource()
+					if source == nil then return nil end
+					current = env.iter(py.load(source))
+				end
+				local item = env.advance(current)
+				if item ~= nil then return item end
+				current = nil
+				env.tick()
+			end
+		end)
+	end
+
+	define("chain", function(args, kw)
+		if next(kw) then fail("TypeError: chain() takes no keyword arguments") end
+		local index = 0
+		return chained(function()
+			index += 1
+			if index > args.n then return nil end
+			return py.store(args[index])
+		end)
+	end)
+
+	local fromIterable = env.keyword(function(args, kw)
+		local v = bind("from_iterable", args, kw, 1, { false })
+		local outer = env.iter(v[1])
+		return chained(function() return env.advance(outer) end)
+	end)
+	env.name(fromIterable, "from_iterable")
+	py.fnAttributes[module.chain] = { __name__ = "chain", from_iterable = fromIterable }
+
+	define("compress", function(args, kw)
+		local v = bind("compress", args, kw, 2, { "data", "selectors" })
+		local data, selectors = env.iter(v[1]), env.iter(v[2])
+		return iterator("compress", function()
+			while true do
+				local item = env.advance(data)
+				if item == nil then return nil end
+				local selector = env.advance(selectors)
+				if selector == nil then return nil end
+				if py.truthy(py.load(selector)) then return item end
+				env.tick()
+			end
+		end)
+	end)
+
+	define("dropwhile", function(args, kw)
+		local v = bind("dropwhile", args, kw, 2, { false, false })
+		local predicate, source = v[1], env.iter(v[2])
+		local dropping = true
+		return iterator("dropwhile", function()
+			while true do
+				local item = env.advance(source)
+				if item == nil or not dropping then return item end
+				if not py.truthy(env.apply(predicate, py.load(item))) then
+					dropping = false
+					return item
+				end
+				env.tick()
+			end
+		end)
+	end)
+
+	define("takewhile", function(args, kw)
+		local v = bind("takewhile", args, kw, 2, { false, false })
+		local predicate, source = v[1], env.iter(v[2])
+		return iterator("takewhile", function()
+			local item = env.advance(source)
+			if item == nil or not py.truthy(env.apply(predicate, py.load(item))) then return nil end
+			return item
+		end)
+	end)
+
+	define("filterfalse", function(args, kw)
+		local v = bind("filterfalse", args, kw, 2, { false, false })
+		local predicate, source = v[1], env.iter(v[2])
+		return iterator("filterfalse", function()
+			while true do
+				local item = env.advance(source)
+				if item == nil then return nil end
+				local value = py.load(item)
+				if predicate ~= nil then value = env.apply(predicate, value) end
+				if not py.truthy(value) then return item end
+				env.tick()
+			end
+		end)
+	end)
+
+	define("groupby", function(args, kw)
+		local v = bind("groupby", args, kw, 1, { "iterable", "key" })
+		local source, keyFunction = env.iter(v[1]), v[2]
+		local item, key, waiting = nil, nil, false -- the item read but not yet handed out
+		local target, grouped, group = nil, false, 0
+
+		local function fetch()
+			if waiting then return true end
+			local nextItem = env.advance(source)
+			if nextItem == nil then return false end
+			item = nextItem
+			key = py.load(item)
+			if keyFunction ~= nil then key = env.apply(keyFunction, key) end
+			waiting = true
+			return true
+		end
+
+		return iterator("groupby", function()
+			group += 1 -- the previous group is now used up
+			while true do
+				if not fetch() then return nil end
+				if not (grouped and env.equal(key, target)) then break end
+				waiting = false
+				env.tick()
+			end
+			target, grouped = key, true
+			local mine, wanted = group, key
+			local members = iterator("_grouper", function()
+				if mine ~= group or not fetch() or not env.equal(key, wanted) then return nil end
+				waiting = false
+				return item
+			end)
+			return py.newTuple({ py.store(wanted), members })
+		end)
+	end)
+
+	define("islice", function(args, kw)
+		if next(kw) then fail("TypeError: islice() takes no keyword arguments") end
+		if args.n < 2 or args.n > 4 then fail("TypeError: islice expected 2 to 4 arguments, got " .. args.n) end
+		local function bound(value, fallback, lowest)
+			if value == nil then return fallback end
+			local n = integer(value)
+			if n < lowest then
+				fail(if lowest == 1 then "ValueError: Step for islice() must be a positive integer or None."
+					else "ValueError: Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.")
+			end
+			return n
+		end
+		local wanted, stop, step = 0, nil, 1
+		if args.n == 2 then
+			stop = bound(args[2], math.huge, 0)
+		else
+			wanted = bound(args[2], 0, 0)
+			stop = bound(args[3], math.huge, 0)
+			step = bound(args[4], 1, 1)
+		end
+		local source, position = env.iter(args[1]), 0
+		return iterator("islice", function()
+			local goal = math.min(wanted, stop)
+			while position < goal do
+				if env.advance(source) == nil then return nil end
+				position += 1
+				env.tick()
+			end
+			if wanted >= stop then return nil end
+			local item = env.advance(source)
+			position += 1
+			wanted += step
+			return item
+		end)
+	end)
+
+	define("pairwise", function(args, kw)
+		local v = bind("pairwise", args, kw, 1, { false })
+		local source, previous = env.iter(v[1]), nil
+		return iterator("pairwise", function()
+			if previous == nil then
+				previous = env.advance(source)
+				if previous == nil then return nil end
+			end
+			local item = env.advance(source)
+			if item == nil then return nil end
+			local pair = { previous, item }
+			previous = item
+			return py.newTuple(pair)
+		end)
+	end)
+
+	define("starmap", function(args, kw)
+		local v = bind("starmap", args, kw, 2, { false, false })
+		local func, source = v[1], env.iter(v[2])
+		return iterator("starmap", function()
+			local item = env.advance(source)
+			if item == nil then return nil end
+			local parts = env.items(py.load(item))
+			for i = 1, #parts do parts[i] = py.load(parts[i]) end
+			return py.store(env.apply(func, table.unpack(parts, 1, #parts)))
+		end)
+	end)
+
+	local teeNodes = setmetatable({}, { __mode = "k" }) -- tee iterator -> its position and source
+
+	define("tee", function(args, kw)
+		local v, given = bind("tee", args, kw, 1, { false, false })
+		local n = if given[2] then integer(v[2]) else 2
+		if n < 0 then fail("ValueError: n must be >= 0") end
+		sized(n)
+		local source, start = env.iter(v[1]), {}
+		local existing = teeNodes[source]
+		if existing then source, start = existing() end
+
+		local function branch(node)
+			local result = iterator("_tee", function()
+				if not node.following then
+					local item = env.advance(source)
+					if item == nil then return nil end
+					node.value, node.following = item, {}
+				end
+				local value = node.value
+				node = node.following
+				return value
+			end)
+			teeNodes[result] = function() return source, node end
+			return result
+		end
+
+		local branches = {}
+		for i = 1, n do branches[i] = branch(start) end
+		return py.newTuple(branches)
+	end)
+
+	define("zip_longest", function(args, kw)
+		for _, name in env.keywordNames(kw) do
+			if name ~= "fillvalue" then fail("TypeError: zip_longest() got an unexpected keyword argument '" .. name .. "'") end
+		end
+		local fill = py.store(py.load(kw.fillvalue))
+		local sources = {}
+		for i = 1, args.n do sources[i] = env.iter(args[i]) end
+		local active = args.n
+		return iterator("zip_longest", function()
+			if active == 0 then return nil end
+			local row = {}
+			for i = 1, args.n do
+				local item = nil
+				if sources[i] then
+					item = env.advance(sources[i])
+					if item == nil then
+						sources[i] = false
+						active -= 1
+						if active == 0 then return nil end
+					end
+				end
+				row[i] = if item == nil then fill else item
+			end
+			return py.newTuple(row)
+		end)
+	end)
+
+	---------------------------------------------------------------- combinatoric
+	define("product", function(args, kw)
+		for _, name in env.keywordNames(kw) do
+			if name ~= "repeat" then fail("TypeError: product() got an unexpected keyword argument '" .. name .. "'") end
+		end
+		local times = if kw["repeat"] ~= nil then integer(py.load(kw["repeat"])) else 1
+		if times < 0 then fail("ValueError: repeat argument cannot be negative") end
+		sized(args.n * times)
+		local given = {}
+		for i = 1, args.n do given[i] = env.items(args[i]) end
+		local pools, empty = {}, false
+		for _ = 1, if args.n > 0 then times else 0 do
+			for _, pool in given do
+				table.insert(pools, pool)
+				if #pool == 0 then empty = true end
+			end
+		end
+		local indices = table.create(#pools, 1)
+		local started = false
+		return iterator("product", function()
+			if empty then return nil end
+			if started then
+				local i = #pools
+				while i > 0 and indices[i] == #pools[i] do
+					indices[i] = 1
+					i -= 1
+				end
+				if i == 0 then return nil end
+				indices[i] += 1
+			end
+			started = true
+			local row = {}
+			for i, pool in pools do row[i] = pool[indices[i]] end
+			return py.newTuple(row)
+		end)
+	end)
+
+	define("permutations", function(args, kw)
+		local v = bind("permutations", args, kw, 1, { "iterable", "r" })
+		local pool = env.items(v[1])
+		local n = #pool
+		local r = if v[2] == nil then n else integer(v[2])
+		if r < 0 then fail("ValueError: r must be non-negative") end
+		local indices, cycles = {}, {}
+		for i = 1, n do indices[i] = i end
+		for i = 1, math.min(r, n) do cycles[i] = n - i + 1 end
+		local started = false
+		local function row()
+			local result = {}
+			for i = 1, r do result[i] = pool[indices[i]] end
+			return py.newTuple(result)
+		end
+		return iterator("permutations", function()
+			if r > n then return nil end
+			if not started then
+				started = true
+				return row()
+			end
+			for i = r, 1, -1 do
+				cycles[i] -= 1
+				if cycles[i] == 0 then
+					table.insert(indices, table.remove(indices, i))
+					cycles[i] = n - i + 1
+				else
+					local j = n - cycles[i] + 1
+					indices[i], indices[j] = indices[j], indices[i]
+					return row()
+				end
+			end
+			return nil
+		end)
+	end)
+
+	local function combinations(name, replacement)
+		define(name, function(args, kw)
+			local v = bind(name, args, kw, 2, { "iterable", "r" })
+			local pool = env.items(v[1])
+			local n, r = #pool, integer(v[2])
+			if r < 0 then fail("ValueError: r must be non-negative") end
+			local possible = if replacement then n > 0 or r == 0 else r <= n
+			local indices = {}
+			if possible then
+				sized(r)
+				for i = 1, r do indices[i] = if replacement then 1 else i end
+			end
+			local started = false
+			return iterator(name, function()
+				if not possible then return nil end
+				if started then
+					local i = r
+					while i > 0 and indices[i] == (if replacement then n else n - r + i) do i -= 1 end
+					if i == 0 then return nil end
+					indices[i] += 1
+					for j = i + 1, r do indices[j] = if replacement then indices[i] else indices[j - 1] + 1 end
+				end
+				started = true
+				local result = {}
+				for i = 1, r do result[i] = pool[indices[i]] end
+				return py.newTuple(result)
+			end)
+		end)
+	end
+	combinations("combinations", false)
+	combinations("combinations_with_replacement", true)
+
+	return module
+end
