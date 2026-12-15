@@ -50,7 +50,7 @@ local function toRoblox(value, depth)
 	end
 	return copy
 end
-local ALLOWED_LIBRARIES = { math = true, random = true, string = true, time = true, functools = true, copy = true, asyncio = true, json = true, io = true, collections = true }
+local ALLOWED_LIBRARIES = { math = true, random = true, string = true, time = true, functools = true, copy = true, asyncio = true, json = true, io = true, collections = true, itertools = true }
 
 -- Roblox constructors and libraries. A float such as 4 / 2 is boxed inside Python and must
 -- be handed to these as a plain number.
@@ -142,7 +142,7 @@ local function newState(options)
 	local model = {} -- object model helpers (hashing, attributes, slices), filled in below
 	-- Iterators are plain functions that return the next item (None as the NONE sentinel) or nil once
 	-- exhausted, so everything that already loops over a function keeps working. The value is the kind.
-	local iterators = setmetatable({}, { __mode = "k" })
+	local iterators = py.iterators -- shared with Runtime, so containers print them properly
 	local fnNames = py.functionNames -- Python functions -> __name__ (shared with Runtime's repr)
 	local function makeIterator(list, kind)
 		local position = 0
@@ -229,6 +229,7 @@ local function newState(options)
 	end
 
 	local function str(value)
+		if type(value) == "function" and py.iteratorReprs[value] then return py.iteratorReprs[value]() end
 		if type(value) == "function" and iterators[value] then return "<" .. iterators[value] .. " object>" end
 		S.noYield += 1
 		local text = builtins.str(value)
@@ -322,6 +323,22 @@ local function newState(options)
 		globals[name] = fn
 		if takesKeywords then keywordBuiltins[fn] = true end
 	end
+	-- input(prompt): options.input shows the line and calls submit(text) when Enter is pressed.
+	define("input", function(...)
+		if select("#", ...) > 1 then fail("TypeError: input expected at most 1 argument, got " .. select("#", ...)) end
+		if S.noYield > 0 then fail("RuntimeError: input() can't be used inside a generator expression or sort key (use a list comprehension)") end
+		if not options.input then fail("RuntimeError: input() needs the PyRunner terminal") end
+		if select("#", ...) == 1 then emit(str((...))) end
+		-- The prompt, and anything printed with end="", stays on the line being typed on.
+		local prompt, answer = pending, nil
+		pending = ""
+		local cancel = options.input(prompt, function(text) answer = text end)
+		if cancel == false then fail("RuntimeError: input() is not available after the program has finished") end
+		while answer == nil and not S.stopped do task.wait() end
+		if S.stopped then fail("execution stopped", true) end
+		S.slice = os.clock()
+		return answer
+	end)
 	define("print", function(args, kw)
 		local parts = {}
 		for i = 1, args.n do parts[i] = str(args[i]) end
@@ -3066,10 +3083,14 @@ local function newState(options)
 				return f
 			end,
 			-- A Python iterator from a function that returns the next item, or nil at the end.
-			iterator = function(nextItem)
-				iterators[nextItem] = "generator"
+			iterator = function(nextItem, kind)
+				iterators[nextItem] = kind or "generator"
 				return nextItem
 			end,
+			iter = function(value) return globals.iter(value) end,
+			advance = function(it) return model.advance(it) end,
+			apply = function(fn, ...) return (call(fn, table.pack(...), {})) end,
+			tick = function() step(S.node) end,
 			each = function(value, visit)
 				local it = call(globals.iter, { n = 1, value }, {})
 				while true do
@@ -3106,12 +3127,16 @@ local function newState(options)
 	end
 
 	local function import(module)
-		if not ALLOWED_LIBRARIES[module] then fail("ModuleNotFoundError: No module named '" .. module .. "' (available: math, random, string, time, functools, copy, asyncio, json, io, collections)") end
+		if not ALLOWED_LIBRARIES[module] then fail("ModuleNotFoundError: No module named '" .. module .. "' (available: math, random, string, time, functools, copy, asyncio, json, io, collections, itertools)") end
 		if module == "asyncio" then return model.loadAsyncio() end
 		if module == "json" then return model.loadJson() end
 		if module == "collections" then
 			model.collectionsModule = model.collectionsModule or { __ismodule = true, attrs = require(Libraries:WaitForChild("collections"))(model.libraryEnv()) }
 			return model.collectionsModule
+		end
+		if module == "itertools" then
+			model.itertoolsModule = model.itertoolsModule or { __ismodule = true, attrs = require(Libraries:WaitForChild("itertools"))(model.libraryEnv()) }
+			return model.itertoolsModule
 		end
 		if module == "io" then
 			model.ioModule = model.ioModule or { __ismodule = true, attrs = require(Libraries:WaitForChild("io"))(model.libraryEnv()) }
@@ -3929,10 +3954,59 @@ def as_completed(aws, *, timeout=None):
 			isModule = true
 		}
 
+		-- eval() and exec() from generated Luau pass variables in and read them back.
+		for name, value in options.variables or {} do scope.vars[name] = value end
 		execBlock(module.body, scope)
+		if options.onScope then options.onScope(scope.vars) end
 	end
 	
+	S.globals = globals
+	S.import = import
 	return S
+end
+
+-- For tools such as the editor: every name a program starts with, and the
+-- modules it may import. These are what the interpreter itself uses.
+function Interpreter.globals()
+	return newState({ output = function() end, onDone = function() end }).globals
+end
+
+function Interpreter.libraries()
+	return table.clone(ALLOWED_LIBRARIES)
+end
+
+-- The names a module offers, for the editor's suggestions.
+function Interpreter.members(name)
+	local S = newState({ output = function() end, onDone = function() end })
+	local found = {}
+
+	for key in pairs(S.import(name).attrs) do
+		table.insert(found, key)
+	end
+
+	-- math, random and the like are wrapped lazily, so list the library itself.
+	if #found == 0 then
+		for key in pairs(require(Libraries:WaitForChild(name))) do
+			if key ~= "__signatures" then
+				table.insert(found, key)
+			end
+		end
+	end
+
+	-- The math library also passes names through to Luau's math, so add the ones
+	-- programs are given (the same lists the interpreter wraps above).
+	if name == "math" then
+		local library = require(Libraries:WaitForChild("math"))
+		local names = string.split("sqrt sin cos tan asin acos atan atan2 sinh cosh tanh exp log log10 log2 pow degrees radians hypot fmod pi floor ceil isinf isnan isfinite modf frexp ldexp", " ")
+
+		for _, key in names do
+			if library[key] ~= nil and not table.find(found, key) then
+				table.insert(found, key)
+			end
+		end
+	end
+
+	return found
 end
 
 function Interpreter.message(problem)
