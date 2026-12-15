@@ -1,0 +1,669 @@
+-- Colours and checks Python source using the interpreter's own modules:
+--   Lexer       what each piece of text is
+--   Parser      syntax errors and the program's structure
+--   Analyzer    what each name refers to, and scoping errors
+--   Interpreter which names and libraries really exist when a program runs
+-- There are no word lists here, so the editor follows the language as it grows.
+
+local Modules = script.Parent:WaitForChild("TranslationModule")
+local AST = require(Modules:WaitForChild("AST"))
+local Lexer = require(Modules:WaitForChild("Lexer"))
+local Parser = require(Modules:WaitForChild("Parser"))
+local Analyzer = require(Modules:WaitForChild("Analyzer"))
+local Interpreter = require(Modules:WaitForChild("Interpreter"))
+
+local Highlighter = {}
+
+-- Dark theme (PyCharm Darcula-style). Only the look is decided here.
+local COLORS = {
+	keyword = "cc7832",
+	string = "6a8759",
+	number = "6897bb",
+	comment = "808080",
+	definition = "ffc66d",
+	builtin = "9876aa",
+	exception = "d47fa6",
+	roblox = "4ec9b0",
+	class = "8fbcf0",
+	parameter = "d9b99b",
+	self = "b35f8d",
+}
+
+local MAX_SYNTAX_ERRORS = 6
+
+local Globals, Libraries
+
+local function runtime()
+	if not Globals then
+		Globals = Interpreter.globals()
+		Libraries = Interpreter.libraries()
+	end
+	return Globals
+end
+
+-- What kind of thing the interpreter has under this name, if anything.
+local function globalClass(Name)
+	local Value = runtime()[Name]
+
+	if Value == nil then
+		-- "property" is created by the interpreter the first time it is used.
+		return if Name == "property" then "builtin" else nil
+	end
+
+	if type(Value) == "table" and type(Value.__mro) == "table" and table.find(Value.__mro, Globals.BaseException) then
+		return "exception"
+	end
+
+	if typeof(Value) == "Instance" or (Analyzer.GLOBALS[Name] and Value == getfenv()[Name]) then
+		return "roblox"
+	end
+
+	return "builtin"
+end
+
+-- Columns from the lexer and parser count characters; strings are indexed by byte.
+local function byteColumn(Line, Column)
+	local Ok, Offset = pcall(utf8.offset, Line, Column)
+	return if Ok and Offset then Offset else #Line + 1
+end
+
+local function escapeRich(Text)
+	Text = string.gsub(Text, "&", "&amp;")
+	Text = string.gsub(Text, "<", "&lt;")
+	return (string.gsub(Text, ">", "&gt;"))
+end
+
+-- Index of the closing quote of the string whose quote is at QuotePos.
+local function stringFinish(Source, QuotePos)
+	local Quote = string.sub(Source, QuotePos, QuotePos)
+	local Triple = string.rep(Quote, 3)
+
+	if string.sub(Source, QuotePos, QuotePos + 2) == Triple then
+		local Close = string.find(Source, Triple, QuotePos + 3, true)
+		return if Close then Close + 2 else #Source
+	end
+
+	local I = QuotePos + 1
+	while I <= #Source do
+		local C = string.sub(Source, I, I)
+		if C == "\\" then
+			I += 2
+		elseif C == Quote then
+			return I
+		elseif C == "\n" then
+			return I - 1
+		else
+			I += 1
+		end
+	end
+
+	return #Source
+end
+
+----------------------------------------------------------------
+-- PARSING (carries on past errors)
+----------------------------------------------------------------
+
+-- Stands in for a broken line, keeping the block structure around it.
+local function placeholder(Line, HasBlock)
+	local Indent = string.match(Line, "^[ \t]*")
+	local Code = string.match((string.gsub(Line, "#.*$", "")), "^%s*(.-)%s*$")
+
+	-- A header missing its colon still has an indented block under it.
+	if string.sub(Code, -1) ~= ":" and not HasBlock then
+		return Indent .. "pass"
+	end
+
+	local Word = string.match(Code, "^%a+")
+
+	if Word == "else" or Word == "except" or Word == "finally" then
+		return Indent .. Word .. ":"
+	elseif Word == "elif" then
+		return Indent .. "elif True:"
+	end
+
+	return Indent .. "if True:"
+end
+
+local function hasBlockUnder(Lines, Number)
+	local Indent = #string.match(Lines[Number], "^[ \t]*")
+
+	for Index = Number + 1, #Lines do
+		if not string.match(Lines[Index], "^%s*$") then
+			return #string.match(Lines[Index], "^[ \t]*") > Indent
+		end
+	end
+
+	return false
+end
+
+-- Returns module (or nil), its tokens, and the set of lines that had to be replaced.
+local function parseWithRecovery(Lines, report)
+	local Patched = table.clone(Lines)
+	local Broken = {}
+
+	for Attempt = 1, MAX_SYNTAX_ERRORS do
+		local Tokens
+		local Ok, Result = pcall(function()
+			Tokens = Lexer.tokenize(table.concat(Patched, "\n"))
+			return Parser.parse(Tokens)
+		end)
+
+		if Ok then
+			return Result, Tokens, Broken
+		end
+
+		if type(Result) ~= "table" or not Result.isTranslationError then
+			break
+		end
+
+		local Number = math.clamp(Result.Line, 1, #Lines)
+		while Number > 1 and string.match(Patched[Number], "^%s*$") do
+			Number -= 1
+		end
+
+		-- Later errors caused only by the replacement lines are not reported.
+		local Previous = Number - 1
+		while Previous > 1 and string.match(Patched[Previous], "^%s*$") do
+			Previous -= 1
+		end
+
+		if Attempt == 1 or ((Result.ErrorType ~= "IndentationError" or not (Broken[Number] or Broken[Previous]))
+			and not string.find(Result.Message, "matching block")
+			and not string.find(Result.Message, "unmatched")) then
+			report(Result.Line, Result.Column, "error", Result.ErrorType .. ": " .. Result.Message)
+		end
+
+		-- A missing block is the fault of the header above the reported line.
+		if string.find(Result.Message, "expected an indented block") and Result.Line > 1 then
+			Number = math.min(Result.Line - 1, #Lines)
+			while Number > 1 and string.match(Patched[Number], "^%s*$") do
+				Number -= 1
+			end
+			Patched[Number] = string.match(Patched[Number], "^[ \t]*") .. "pass"
+			Broken[Number] = true
+			continue
+		end
+
+		if Broken[Number] then
+			break
+		end
+
+		Broken[Number] = true
+
+		local OpenString = string.find(Result.Message, "unterminated string")
+			and (string.find(Lines[Number], '"""', 1, true) or string.find(Lines[Number], "'''", 1, true))
+
+		Patched[Number] = placeholder(Patched[Number], hasBlockUnder(Patched, Number))
+
+		if OpenString then
+			for Index = Number + 1, #Patched do
+				Patched[Index] = ""
+				Broken[Index] = true
+			end
+		end
+	end
+
+	return nil, nil, Broken
+end
+
+-- Tokens of one line on its own, for lines the parser could not take.
+local function lineTokens(Line, Number)
+	local Text = Line
+
+	for _ = 1, 8 do
+		local Ok, Result = pcall(Lexer.tokenize, Text, { line = Number, col = 1, expression = true })
+
+		if Ok then
+			return Result
+		end
+
+		if type(Result) ~= "table" then
+			break
+		end
+
+		local Open = string.match(tostring(Result.Message), "^'([%(%[{])' was never closed")
+
+		if Open then
+			Text ..= "\n" .. ({ ["("] = ")", ["["] = "]", ["{"] = "}" })[Open]
+		else
+			Text = string.sub(Text, 1, byteColumn(Text, Result.Column) - 1)
+		end
+	end
+
+	return {}
+end
+
+----------------------------------------------------------------
+-- CHECKS
+----------------------------------------------------------------
+
+local function addTargets(Target, Into)
+	if Target.kind == "Name" then
+		Into[Target.id] = Target
+	elseif Target.kind == "Starred" then
+		addTargets(Target.value, Into)
+	elseif Target.kind == "Tuple" or Target.kind == "List" then
+		for _, Element in Target.elements do
+			addTargets(Element, Into)
+		end
+	end
+end
+
+-- Every name read somewhere under Node (assignment targets do not count).
+local function readNames(Node, Into)
+	if Node.kind == "Name" then
+		Into[Node.id] = true
+		return
+	end
+
+	if Node.kind == "Assign" then
+		readNames(Node.value, Into)
+		for _, Target in Node.targets do
+			if Target.kind ~= "Name" and Target.kind ~= "Tuple" and Target.kind ~= "List" then
+				readNames(Target, Into)
+			end
+		end
+		return
+	end
+
+	AST.children(Node, function(Child)
+		readNames(Child, Into)
+	end)
+end
+
+-- Names a function assigns itself and then never reads.
+local function checkUnused(Function, report)
+	local Read, Stored, Shared = {}, {}, {}
+
+	local function collect(Node)
+		if Node.kind == "Assign" then
+			for _, Target in Node.targets do
+				addTargets(Target, Stored)
+			end
+		elseif Node.kind == "Global" or Node.kind == "Nonlocal" then
+			for _, Name in Node.names do
+				Shared[Name] = true
+			end
+		elseif Node.kind == "FunctionDef" or Node.kind == "ClassDef" then
+			return
+		end
+		AST.children(Node, collect)
+	end
+
+	for _, Statement in Function.body do
+		collect(Statement)
+		readNames(Statement, Read)
+	end
+
+	for Name, Node in Stored do
+		if not Read[Name] and not Shared[Name] and string.sub(Name, 1, 1) ~= "_" then
+			report(Node.line, Node.col, "warning", "'" .. Name .. "' is assigned but never used")
+		end
+	end
+end
+
+local ENDS_BLOCK = { Return = true, Break = true, Continue = true, Raise = true }
+
+local function checkReachable(Body, report)
+	for Index = 1, #(Body or {}) - 1 do
+		if ENDS_BLOCK[Body[Index].kind] then
+			local Next = Body[Index + 1]
+			report(Next.line, Next.col, "warning", "this code can never run")
+			return
+		end
+	end
+end
+
+local function checkTree(Module, Analysis, Assumed, report)
+	local ReadAnywhere = {}
+	readNames(Module, ReadAnywhere)
+
+	local function walk(Node, Context)
+		local Kind = Node.kind
+
+		checkReachable(Node.body and Node.body.kind == nil and Node.body or nil, report)
+		checkReachable(Node.orelse and Node.orelse.kind == nil and Node.orelse or nil, report)
+		checkReachable(Node.finalbody, report)
+		for _, Part in Node.branches or Node.handlers or {} do
+			checkReachable(Part.body, report)
+		end
+
+		if Kind == "Name" then
+			if Analysis.kind[Node] == "global" and not globalClass(Node.id) and not Context.extra[Node.id] then
+				report(Node.line, Node.col, "error", "NameError: name '" .. Node.id .. "' is not defined")
+			end
+			return
+		elseif Kind == "Return" or Kind == "Yield" or Kind == "YieldFrom" then
+			if not Context.inFunction then
+				local Word = if Kind == "Return" then "return" else "yield"
+				report(Node.line, Node.col, "error", "SyntaxError: '" .. Word .. "' outside function")
+			end
+		elseif (Kind == "Break" or Kind == "Continue") and not Context.inLoop then
+			report(Node.line, Node.col, "error", "SyntaxError: '" .. string.lower(Kind) .. "' outside loop")
+		elseif Kind == "Import" or Kind == "ImportFrom" then
+			for _, Item in Node.names do
+				local ModuleName = Node.module or Item.module
+				local Bound = Item.alias or Item.name or Item.module
+
+				if not Libraries[ModuleName] then
+					report(Node.line, Node.col, "error", "ModuleNotFoundError: No module named '" .. ModuleName .. "'")
+				elseif Bound ~= "*" and not ReadAnywhere[Bound] then
+					report(Node.line, Node.col, "warning", "'" .. Bound .. "' is imported but never used")
+				end
+			end
+		end
+
+		local Inner = Context
+
+		-- Bindings the analyzer does not record for itself.
+		local function child(Changes)
+			local Copy = table.clone(Context)
+			Copy.extra = table.clone(Context.extra)
+			for Key, Value in Changes do
+				Copy[Key] = Value
+			end
+			return Copy
+		end
+
+		if Kind == "FunctionDef" or Kind == "Lambda" then
+			Inner = child({ inFunction = true, inLoop = false })
+			if Node.kwarg then
+				Inner.extra[Node.kwarg.id] = true
+			end
+			if Kind == "FunctionDef" then
+				checkUnused(Node, report)
+			end
+		elseif Kind == "ClassDef" then
+			Inner = child({ inFunction = false, inLoop = false })
+			for _, Statement in Node.body do
+				if Statement.kind == "FunctionDef" then
+					Inner.extra[Statement.name] = true
+				elseif Statement.kind == "Assign" then
+					local Names = {}
+					for _, Target in Statement.targets do
+						addTargets(Target, Names)
+					end
+					for Name in Names do
+						Inner.extra[Name] = true
+					end
+				end
+			end
+		elseif Kind == "DictComp" or Kind == "SetComp" then
+			Inner = child({})
+			local Names = {}
+			for _, Target in Node.targets do
+				addTargets(Target, Names)
+			end
+			for Name in Names do
+				Inner.extra[Name] = true
+			end
+		elseif Kind == "For" or Kind == "While" then
+			Inner = child({ inLoop = true })
+		end
+
+		AST.children(Node, function(Child)
+			-- Type hints are never run, so unknown names in them are fine.
+			if Child ~= Node.annotation and Child ~= Node.returns then
+				walk(Child, Inner)
+			end
+		end)
+	end
+
+	walk(Module, { inFunction = false, inLoop = false, extra = Assumed })
+end
+
+----------------------------------------------------------------
+-- ENTRY POINT
+----------------------------------------------------------------
+
+-- Returns { lines = { RichText per source line }, problems = { { line, from, to, severity, message } } }
+function Highlighter.analyze(Source)
+	runtime()
+
+	local Lines = string.split(Source, "\n")
+	local Starts = {}
+	local Offset = 1
+
+	for Index, Line in Lines do
+		Starts[Index] = Offset
+		Offset += #Line + 1
+	end
+
+	local Problems, Seen = {}, {}
+
+	local function report(Number, Column, Severity, Message)
+		Number = math.clamp(Number or 1, 1, #Lines)
+		local Line = Lines[Number]
+		local From = byteColumn(Line, Column or 1)
+		local Word = string.match(Line, "^[%w_]+", From)
+		local To = if Word then From + #Word - 1 else #Line
+		local Key = Number .. ":" .. From .. ":" .. Message
+
+		if not Seen[Key] then
+			Seen[Key] = true
+			table.insert(Problems, {
+				line = Number, from = From, to = math.max(To, From),
+				severity = Severity, message = Message,
+			})
+		end
+	end
+
+	local Module, Tokens, Broken = parseWithRecovery(Lines, report)
+
+	------------------------------------------------------------ meaning of names
+
+	local NameAt, Declared = {}, {} -- "line:col" -> node; binding -> "class"
+	local Analysis = nil
+
+	if Module then
+		pcall(function()
+			Analysis = Analyzer.analyze(Module, {
+				errors = 0,
+				error = function(Kind, Message, Node)
+					report(Node and Node.line, Node and Node.col, "error", Kind .. ": " .. Message)
+				end,
+				warn = function(Message, Node)
+					-- Undefined names are checked below, against what really exists.
+					local Name = string.match(Message, "^'([%w_]+)' shadows")
+					if Name and globalClass(Name) then
+						report(Node.line, Node.col, "warning", "'" .. Name .. "' hides the built-in of the same name")
+					end
+				end,
+				add = function(P)
+					report(P.Line, P.Column, "error", P.ErrorType .. ": " .. P.Message)
+				end,
+			})
+		end)
+
+		local function index(Node)
+			if Node.kind == "Name" or Node.kind == "Param" then
+				NameAt[Node.line .. ":" .. Node.col] = Node
+			elseif Node.kind == "ClassDef" and Analysis and Analysis.binding[Node] then
+				Declared[Analysis.binding[Node]] = "class"
+			end
+			AST.children(Node, index)
+		end
+		index(Module)
+
+		if Analysis then
+			-- Names mentioned on a broken line may well be defined there.
+			local Assumed = {}
+			for Number in Broken do
+				for Word in string.gmatch(Lines[Number], "[%a_][%w_]*") do
+					Assumed[Word] = true
+				end
+			end
+			pcall(checkTree, Module, Analysis, Assumed, report)
+		end
+	end
+
+	------------------------------------------------------------ colours
+
+	local Paint, InString = {}, {} -- byte position -> colour / true
+
+	local function paint(From, To, Color)
+		for Position = From, To do
+			Paint[Position] = Color
+		end
+	end
+
+	local function colorName(Token, Previous)
+		local Name = Token.value
+
+		if Previous and Previous.type == "KEYWORD" and (Previous.value == "def" or Previous.value == "class") then
+			return COLORS.definition
+		elseif Previous and Previous.type == "OP" and Previous.value == "." then
+			return nil -- an attribute
+		elseif Name == "self" or Name == "cls" then
+			return COLORS.self
+		end
+
+		local Node = NameAt[Token.line .. ":" .. Token.col]
+
+		if Node and Node.id == Name then
+			if Node.kind == "Param" then
+				return COLORS.parameter
+			end
+
+			local Binding = Analysis and Analysis.binding[Node]
+
+			if Binding then
+				return if Binding.isParam then COLORS.parameter
+					elseif Declared[Binding] == "class" then COLORS.class
+					else nil
+			end
+		end
+
+		local Class = globalClass(Name)
+		return Class and COLORS[Class]
+	end
+
+	local colorTokens
+
+	function colorTokens(List)
+		local Previous = nil
+
+		for _, Token in List do
+			local Kind = Token.type
+			local Line = Lines[Token.line]
+
+			if not Line or Broken[Token.line] and List == Tokens then
+				Previous = Token
+				continue
+			end
+
+			local From = Starts[Token.line] + byteColumn(Line, Token.col) - 1
+
+			if Kind == "STRING" or Kind == "FSTRING" then
+				local QuotePos = string.find(Source, "[\"']", From)
+
+				if QuotePos then
+					local To = stringFinish(Source, QuotePos)
+					paint(From, To, COLORS.string)
+
+					for Position = From, To do
+						InString[Position] = true
+					end
+				end
+
+				-- The {expressions} inside an f-string are code again.
+				if Kind == "FSTRING" then
+					for _, Part in Token.value do
+						if Part.kind == "expr" and Lines[Part.line] then
+							local Start = Starts[Part.line] + byteColumn(Lines[Part.line], Part.col) - 1
+							paint(Start, Start + #Part.source - 1, nil)
+
+							local Ok, Inner = pcall(Lexer.tokenize, Part.source, {
+								line = Part.line, col = Part.col, expression = true,
+							})
+
+							if Ok then
+								colorTokens(Inner)
+							end
+						end
+					end
+				end
+			elseif Kind == "NUMBER" then
+				paint(From, From + #Token.value - 1, COLORS.number)
+			elseif Kind == "KEYWORD" then
+				paint(From, From + #Token.value - 1, COLORS.keyword)
+			elseif Kind == "NAME" then
+				paint(From, From + #Token.value - 1, colorName(Token, Previous))
+			end
+
+			Previous = Token
+		end
+	end
+
+	if Tokens then
+		colorTokens(Tokens)
+	end
+
+	for Number, Line in Lines do
+		if not Tokens or Broken[Number] then
+			colorTokens(lineTokens(Line, Number))
+		end
+	end
+
+	-- The lexer drops comments: a comment is any # that is not inside a string.
+	-- A quote with no token is a string that has not been closed yet.
+	local OpenTriple = false
+
+	for Number, Line in Lines do
+		local First = Starts[Number]
+
+		if OpenTriple then
+			paint(First, First + #Line - 1, COLORS.string)
+			continue
+		end
+
+		for Column = 1, #Line do
+			local Position = First + Column - 1
+			local Char = string.sub(Line, Column, Column)
+
+			if InString[Position] then
+				continue
+			elseif Char == "#" then
+				paint(Position, First + #Line - 1, COLORS.comment)
+				break
+			elseif (Char == '"' or Char == "'") and Broken[Number] then
+				paint(Position, First + #Line - 1, COLORS.string)
+				local Three = string.sub(Line, Column, Column + 2)
+				OpenTriple = Three == '"""' or Three == "'''"
+				break
+			end
+		end
+	end
+
+	local Rich = {}
+
+	for Number, Line in Lines do
+		local Parts = {}
+		local First = Starts[Number]
+		local Column = 1
+
+		while Column <= #Line do
+			local Color = Paint[First + Column - 1]
+			local Last = Column
+
+			while Last < #Line and Paint[First + Last] == Color do
+				Last += 1
+			end
+
+			local Text = escapeRich(string.sub(Line, Column, Last))
+			table.insert(Parts, if Color then `<font color="#{Color}">{Text}</font>` else Text)
+			Column = Last + 1
+		end
+
+		Rich[Number] = table.concat(Parts)
+	end
+
+	table.sort(Problems, function(A, B)
+		return A.line < B.line or (A.line == B.line and A.from < B.from)
+	end)
+
+	return { lines = Rich, problems = Problems }
+end
+
+return Highlighter
