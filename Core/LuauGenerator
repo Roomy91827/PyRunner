@@ -621,6 +621,7 @@ return function(module, analysis, libraries, root)
 			local parts = {}
 			for _, part in node.parts do
 				if part.kind == "text" then table.insert(parts, quote(part.value))
+				elseif part.repr then table.insert(parts, use("__pyB") .. ".repr(" .. expr(part.expression) .. ")")
 				elseif part.spec and part.spec ~= "" then
 					table.insert(parts, use("__pyrt") .. ".format(" .. expr(part.expression) .. ", " .. quote(part.spec) .. ")")
 				else table.insert(parts, use("__pyB") .. ".str(" .. expr(part.expression) .. ")") end
