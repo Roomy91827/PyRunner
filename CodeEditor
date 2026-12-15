@@ -1,190 +1,16 @@
 -- One code editor: highlighting, fold arrows, caret and selection.
 -- Every tab has its own, so several can be on screen and edited at once.
 
+local Autocomplete = require(script.Parent:WaitForChild("Autocomplete"))
 local Folding = require(script.Parent:WaitForChild("Folding"))
+local Highlighter = require(script.Parent:WaitForChild("Highlighter"))
 
 local CodeEditor = {}
 
--- Colors follow a dark Python theme (PyCharm Darcula-style).
-local KEYWORD_COLOR = "cc7832" -- orange: keywords, True/False/None
-local BUILTIN_COLOR = "9876aa" -- purple: builtin functions, exceptions
-local STRING_COLOR = "6a8759" -- green: strings (incl. f/r/b prefixes)
-local NUMBER_COLOR = "6897bb" -- blue: int / float / hex / binary literals
-local COMMENT_COLOR = "808080" -- gray: comments
-local DEFINITION_COLOR = "ffc66d" -- gold: names after def / class
-local ROBLOX_COLOR = "4ec9b0" -- teal: exposed Roblox globals
-
-local KEYWORDS = {
-	["and"] = true, ["as"] = true, ["assert"] = true, ["async"] = true, ["await"] = true,
-	["break"] = true, ["class"] = true, ["continue"] = true, ["def"] = true, ["del"] = true,
-	["elif"] = true, ["else"] = true, ["except"] = true, ["finally"] = true, ["for"] = true,
-	["from"] = true, ["global"] = true, ["if"] = true, ["import"] = true, ["in"] = true,
-	["is"] = true, ["lambda"] = true, ["nonlocal"] = true, ["not"] = true, ["or"] = true,
-	["pass"] = true, ["raise"] = true, ["return"] = true, ["try"] = true, ["while"] = true,
-	["with"] = true, ["yield"] = true,
-}
-local CONSTANTS = { True = true, False = true, None = true }
-
-local BUILTINS = {
-	print = true, len = true, range = true, str = true, int = true,
-	float = true, bool = true, dict = true, list = true, tuple = true,
-	isinstance = true, abs = true, sorted = true, min = true, max = true,
-	sum = true, enumerate = true, reversed = true, zip = true, map = true,
-	filter = true, any = true, all = true, round = true, chr = true,
-	ord = true, type = true, repr = true, super = true, iter = true,
-	next = true, input = true, hex = true, bin = true, oct = true,
-}
-
-local EXCEPTIONS = {
-	BaseException = true, Exception = true, ArithmeticError = true,
-	AssertionError = true, AttributeError = true, IndentationError = true,
-	IndexError = true, KeyError = true, KeyboardInterrupt = true,
-	LookupError = true, MemoryError = true, ModuleNotFoundError = true,
-	NameError = true, NotImplementedError = true, OSError = true,
-	OverflowError = true, RecursionError = true, RuntimeError = true,
-	StopIteration = true, SyntaxError = true, SystemExit = true,
-	TimeoutError = true, TypeError = true, UnboundLocalError = true,
-	UnsupportedError = true, ValueError = true, ZeroDivisionError = true,
-	ImportError = true,
-}
-
-local ROBLOX_GLOBALS = {
-	game = true, workspace = true, script = true, Enum = true,
-	Instance = true, task = true, Vector2 = true, Vector3 = true,
-	CFrame = true, Color3 = true, UDim = true, UDim2 = true,
-	TweenInfo = true, Ray = true, NumberRange = true,
-	NumberSequence = true, BrickColor = true,
-}
-
-local function escapeRich(Text)
-	Text = string.gsub(Text, "&", "&amp;")
-	Text = string.gsub(Text, "<", "&lt;")
-	return string.gsub(Text, ">", "&gt;")
-end
-
-local function pushToken(Parts, Text, Color)
-	if Text == "" then
-		return
-	end
-
-	local Escaped = escapeRich(Text)
-
-	if Color then
-		table.insert(Parts, `<font color="#{Color}">{Escaped}</font>`)
-	else
-		table.insert(Parts, Escaped)
-	end
-end
-
--- Finds where a string literal starting at QuotePos ends (index of its
--- closing quote, or the last index of an unterminated literal).
-local function stringFinish(Source, Quote, QuotePos, Size)
-	local Triple = Quote:rep(3)
-
-	if string.sub(Source, QuotePos, QuotePos + 2) == Triple then
-		local Close = string.find(Source, Triple, QuotePos + 3, true)
-		return if Close then Close + 2 else Size
-	end
-
-	local I = QuotePos + 1
-	while I <= Size do
-		local C = string.sub(Source, I, I)
-		if C == "\\" then
-			I += 2
-		elseif C == Quote then
-			return I
-		elseif C == "\n" then
-			return I - 1 -- unterminated: stop at the line break
-		else
-			I += 1
-		end
-	end
-
-	return Size
-end
-
--- Tokenizes Python source and returns RichText for the Highlight label.
-local function highlightPython(Source)
-	local Parts = {}
-	local Pos = 1
-	local Size = #Source
-
-	while Pos <= Size do
-		local Char = string.sub(Source, Pos, Pos)
-
-		if Char == "#" then
-			local Newline = string.find(Source, "\n", Pos, true)
-			local Finish = if Newline then Newline - 1 else Size
-			pushToken(Parts, string.sub(Source, Pos, Finish), COMMENT_COLOR)
-			Pos = Finish + 1
-		else
-			-- A string may carry an f/r/b/u prefix (f"...", rb'...').
-			local Prefix = string.match(Source, "^[fFrRbBuU][fFrRbBuU]?['\"]", Pos)
-
-			if Prefix or Char == '"' or Char == "'" then
-				local QuotePos = if Prefix then Pos + #Prefix - 1 else Pos
-				local Quote = string.sub(Source, QuotePos, QuotePos)
-				local Finish = stringFinish(Source, Quote, QuotePos, Size)
-				pushToken(Parts, string.sub(Source, Pos, Finish), STRING_COLOR)
-				Pos = Finish + 1
-			else
-				local Rest = string.sub(Source, Pos)
-				local Word = string.match(Rest, "^[A-Za-z_][A-Za-z0-9_]*")
-
-				if Word then
-					local Color
-					if KEYWORDS[Word] or CONSTANTS[Word] then
-						Color = KEYWORD_COLOR
-					elseif BUILTINS[Word] or EXCEPTIONS[Word] then
-						Color = BUILTIN_COLOR
-					elseif ROBLOX_GLOBALS[Word] then
-						Color = ROBLOX_COLOR
-					end
-
-					pushToken(Parts, Word, Color)
-					Pos += #Word
-
-					-- The name after def/class is a definition.
-					if Word == "def" or Word == "class" then
-						local Gap, Name = string.match(string.sub(Source, Pos), "^(%s*)([A-Za-z_][A-Za-z0-9_]*)")
-						if Name then
-							pushToken(Parts, Gap)
-							pushToken(Parts, Name, DEFINITION_COLOR)
-							Pos += #Gap + #Name
-						end
-					end
-				else
-					local Number = string.match(Rest, "^0[xX]%x+")
-						or string.match(Rest, "^0[bB][01]+")
-						or string.match(Rest, "^0[oO]%d+")
-
-					if not Number then
-						Number = string.match(Rest, "^%d[%d_]*")
-							or string.match(Rest, "^%.%d[%d_]*")
-
-						if Number then
-							Number ..= (string.match(Rest, "^%.%d[%d_]*", #Number + 1) or "")
-							Number ..= (string.match(Rest, "^[eE][+-]?%d+", #Number + 1) or "")
-						end
-					end
-
-					if Number then
-						pushToken(Parts, Number, NUMBER_COLOR)
-						Pos += #Number
-					else
-						pushToken(Parts, Char)
-						Pos += 1
-					end
-				end
-			end
-		end
-	end
-
-	return table.concat(Parts)
-end
-
 local CARET_X_OFFSET = 2
 local SELECTION_COLOR = Color3.fromRGB(42, 88, 160)
+local PROBLEM_COLORS = { error = Color3.fromRGB(255, 85, 85), warning = Color3.fromRGB(230, 180, 60) }
+local PROBLEM_DELAY = 0.4 -- seconds without typing before underlines appear
 
 -- Frame is a fresh clone of the Studio-built Editor; Gui holds the hidden measuring label.
 function CodeEditor.new(Frame, Gui, Code)
@@ -255,6 +81,7 @@ function CodeEditor.new(Frame, Gui, Code)
 			Input.Position.X.Scale * Width + Input.TextBounds.X + Input.TextSize,
 			1
 		)
+		EndRoom.Position = UDim2.fromOffset(0, Input.TextBounds.Y + Input.TextSize + 6)
 	end
 
 	Input:GetPropertyChangedSignal("TextBounds"):Connect(placeEndRoom)
@@ -267,12 +94,242 @@ function CodeEditor.new(Frame, Gui, Code)
 	local LastMove = os.clock()
 
 	local Editor = { Frame = Frame, Input = Input }
+	local Complete = nil -- suggestions, attached once the first text is in
 
 	local function setEditorText(Text)
 		SettingText = true
 		LastText = Text
 		Input.Text = Text
 		SettingText = false
+	end
+
+	------------------------------------------------------------ problems
+
+	local Problems = {} -- { row (visible line), from, to, severity, message }
+	local Underlines = {}
+	local Generation = 0
+
+	Gutter.RichText = true
+
+	-- One line under the code: how many problems, and the one on the caret's line.
+	local Bar = Instance.new("TextButton")
+	Bar.Name = "ProblemBar"
+	Bar.AutoButtonColor = false
+	Bar.BorderSizePixel = 0
+	Bar.BackgroundColor3 = Color3.fromRGB(37, 37, 42)
+	Bar.TextColor3 = Color3.fromRGB(230, 230, 235)
+	Bar.Font = Enum.Font.Code
+	Bar.RichText = false
+	Bar.TextXAlignment = Enum.TextXAlignment.Left
+	Bar.TextTruncate = Enum.TextTruncate.AtEnd
+	Bar.AnchorPoint = Vector2.new(0, 1)
+	Bar.ZIndex = 8
+	Bar.Visible = false
+	Bar.Parent = Frame.Parent
+
+	local function placeBar()
+		Bar.Position = UDim2.fromScale(Frame.Position.X.Scale, Frame.Position.Y.Scale + Frame.Size.Y.Scale)
+		Bar.Size = UDim2.new(Frame.Size.X.Scale, 0, 0, Input.TextSize + 6)
+		Bar.TextSize = math.max(Input.TextSize - 1, 9)
+		Bar.Visible = Frame.Visible and #Problems > 0
+	end
+
+	Frame:GetPropertyChangedSignal("Position"):Connect(placeBar)
+	Frame:GetPropertyChangedSignal("Size"):Connect(placeBar)
+	Frame:GetPropertyChangedSignal("Visible"):Connect(placeBar)
+
+	local function caretRow()
+		if Input.CursorPosition < 1 then
+			return 0
+		end
+		return #string.split(string.sub(Input.Text, 1, Input.CursorPosition - 1), "\n")
+	end
+
+	local function updateBar()
+		placeBar()
+
+		if #Problems == 0 then
+			return
+		end
+
+		local Errors = 0
+		local Shown = nil
+		local Row = caretRow()
+
+		for _, Problem in Problems do
+			if Problem.severity == "error" then
+				Errors += 1
+			end
+			if Problem.row == Row and (not Shown or (Problem.severity == "error" and Shown.severity ~= "error")) then
+				Shown = Problem
+			end
+		end
+
+		if not Shown then
+			for _, Problem in Problems do
+				if Problem.severity == "error" then
+					Shown = Problem
+					break
+				end
+			end
+			Shown = Shown or Problems[1]
+		end
+
+		Bar.Text = string.format(" ✖ %d  ⚠ %d   Ln %d: %s", Errors, #Problems - Errors, Shown.line, Shown.message)
+		Bar.TextColor3 = PROBLEM_COLORS[Shown.severity]
+	end
+
+	local function drawUnderlines()
+		local Lines = string.split(Input.Text, "\n")
+		local Used = 0
+
+		for _, Problem in Problems do
+			local Line = Lines[Problem.row]
+
+			if not Line then
+				continue
+			end
+
+			Used += 1
+
+			local Mark = Underlines[Used]
+
+			if not Mark then
+				Mark = Instance.new("Frame")
+				Mark.Name = "ProblemMark"
+				Mark.BorderSizePixel = 0
+				Mark.ZIndex = Input.ZIndex + 1
+				Mark.Parent = Input
+				Underlines[Used] = Mark
+			end
+
+			local Left = textWidth(string.sub(Line, 1, Problem.from - 1))
+			local Width = textWidth(string.sub(Line, Problem.from, Problem.to))
+
+			Mark.BackgroundColor3 = PROBLEM_COLORS[Problem.severity]
+			Mark.Position = UDim2.fromOffset(CARET_X_OFFSET + Left, Problem.row * Input.TextSize - 2)
+			Mark.Size = UDim2.fromOffset(math.max(Width, Input.TextSize * 0.5), 2)
+			Mark.Visible = true
+		end
+
+		for Index = Used + 1, #Underlines do
+			Underlines[Index].Visible = false
+		end
+	end
+
+	-- Line numbers, coloured where a line has a problem.
+	local function drawGutter(Numbers)
+		local Worst = {}
+
+		for _, Problem in Problems do
+			if Worst[Problem.row] ~= "error" then
+				Worst[Problem.row] = Problem.severity
+			end
+		end
+
+		local Out = {}
+
+		for Row, Number in Numbers do
+			local Severity = Worst[Row]
+			Out[Row] = if Severity
+				then `<font color="#{PROBLEM_COLORS[Severity]:ToHex()}">{Number}</font>`
+				else tostring(Number)
+		end
+
+		Gutter.Text = table.concat(Out, "\n")
+	end
+
+	-- Clicking the bar moves the caret to the next problem.
+	Bar.Activated:Connect(function()
+		local Row = caretRow()
+		local Target = Problems[1]
+
+		for _, Problem in Problems do
+			if Problem.row > Row then
+				Target = Problem
+				break
+			end
+		end
+
+		if not Target then
+			return
+		end
+
+		local Lines = string.split(Input.Text, "\n")
+		local Position = 0
+
+		for Index = 1, math.min(Target.row, #Lines) - 1 do
+			Position += #Lines[Index] + 1
+		end
+
+		Input:CaptureFocus()
+		Input.CursorPosition = Position + Target.from
+	end)
+
+	-- Colours the text and checks it. Folded blocks are checked too; their
+	-- problems are shown on the folded line.
+	local function analyze()
+		local Visible = string.split(Input.Text, "\n")
+		local Numbers = Folding.lineNumbers(Input.Text)
+		local Result = Highlighter.analyze(Folding.expand(Input.Text))
+
+		local Shown = {}
+
+		for Row, Line in Visible do
+			local Rich = Result.lines[Numbers[Row]] or ""
+
+			if Folding.isFolded(Line) then
+				Rich ..= " ⋯"
+			end
+
+			Shown[Row] = Rich
+		end
+
+		Highlight.Text = table.concat(Shown, "\n")
+
+		local Found = {}
+
+		for _, Problem in Result.problems do
+			local Row = 1
+
+			for Index, Number in Numbers do
+				if Number <= Problem.line then
+					Row = Index
+				end
+			end
+
+			local Hidden = Numbers[Row] ~= Problem.line
+
+			table.insert(Found, {
+				row = Row,
+				line = Problem.line,
+				from = if Hidden then 1 else Problem.from,
+				to = if Hidden then #Visible[Row] else Problem.to,
+				severity = Problem.severity,
+				message = Problem.message,
+			})
+		end
+
+		Generation += 1
+		local Mine = Generation
+
+		-- Old underlines would sit in the wrong places while typing.
+		for _, Mark in Underlines do
+			Mark.Visible = false
+		end
+
+		drawGutter(Numbers)
+
+		task.delay(PROBLEM_DELAY, function()
+			if Mine ~= Generation or not Frame.Parent then
+				return
+			end
+
+			Problems = Found
+			drawGutter(Numbers)
+			drawUnderlines()
+			updateBar()
+		end)
 	end
 
 	local function getArrow(Index)
@@ -329,6 +386,11 @@ function CodeEditor.new(Frame, Gui, Code)
 
 	local function refresh()
 		if string.find(Input.Text, "\t", 1, true) then
+			-- With suggestions open, Tab accepts one instead of indenting.
+			if Complete and Complete.tryTab() then
+				return
+			end
+
 			local Cursor = Input.CursorPosition
 			local _, Tabs = string.gsub(string.sub(Input.Text, 1, math.max(Cursor - 1, 0)), "\t", "")
 
@@ -353,8 +415,7 @@ function CodeEditor.new(Frame, Gui, Code)
 		end
 
 		-- Line numbers skip over folded lines; a marker is drawn as "⋯".
-		Gutter.Text = table.concat(Folding.lineNumbers(Input.Text), "\n")
-		Highlight.Text = (string.gsub(highlightPython(Input.Text), Folding.MARKER, "⋯"))
+		analyze()
 		refreshArrows()
 	end
 
@@ -436,7 +497,7 @@ function CodeEditor.new(Frame, Gui, Code)
 		local Lines = string.split(string.sub(Input.Text, 1, Input.CursorPosition - 1), "\n")
 		local Height = Input.TextSize
 		local Top = (#Lines - 1) * Height
-		local View = Frame.AbsoluteWindowSize
+		local View = Frame.AbsoluteWindowSize - Vector2.new(0, Input.TextSize + 6)
 		local X = Frame.CanvasPosition.X
 		local Y = Frame.CanvasPosition.Y
 
@@ -487,6 +548,7 @@ function CodeEditor.new(Frame, Gui, Code)
 		updateCaret()
 		updateSelection()
 		scrollToCursor()
+		updateBar()
 	end)
 
 	Input:GetPropertyChangedSignal("SelectionStart"):Connect(updateSelection)
@@ -557,6 +619,28 @@ function CodeEditor.new(Frame, Gui, Code)
 		layoutMargins()
 		refreshArrows()
 		updateCaret()
+		drawUnderlines()
+		updateBar()
+	end
+
+	-- Puts the caret at the start of a line of the full program.
+	function Editor:GoToLine(Line)
+		local Numbers = Folding.lineNumbers(Input.Text)
+		local Lines = string.split(Input.Text, "\n")
+		local Position = 1
+
+		for Row = 1, #Lines - 1 do
+			if (Numbers[Row + 1] or math.huge) > Line then
+				break
+			end
+
+			Position += #Lines[Row] + 1
+		end
+
+		task.defer(function()
+			Input:CaptureFocus()
+			Input.CursorPosition = Position
+		end)
 	end
 
 	function Editor:GetText()
@@ -565,12 +649,16 @@ function CodeEditor.new(Frame, Gui, Code)
 
 	function Editor:Destroy()
 		task.cancel(Blink)
+		Complete.destroy()
+		Generation += 1
 		Measure:Destroy()
+		Bar:Destroy()
 		Frame:Destroy()
 	end
 
 	Input.Text = Code
 	refresh()
+	Complete = Autocomplete.attach(Frame, Input, Caret)
 
 	return Editor
 end
