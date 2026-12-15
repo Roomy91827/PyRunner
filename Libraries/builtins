@@ -369,7 +369,7 @@ function _.isinstance(value, class)
 		local meta = type(value) == "table" and getmetatable(value)
 		return type(value) == "table" and (meta == Runtime.DictMeta or (meta == nil and not Runtime.isList(value)))
 	elseif type(class) == "table" and (Runtime.isList(class) or Runtime.isTuple(class)) then
-		for _, option in class do
+		for _index, option in class do
 			if _.isinstance(value, option) then
 				return true
 			end
@@ -379,6 +379,10 @@ function _.isinstance(value, class)
 
 	local meta = type(value) == "table" and getmetatable(value)
 	local current = meta and meta.__pyclass
+
+	if current and current.__mro then
+		return table.find(current.__mro, class) ~= nil
+	end
 
 	while current do
 		if current == class then
