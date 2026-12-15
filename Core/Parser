@@ -495,20 +495,68 @@ function Parser:parseTry()
 	})
 end
 
--- with a as x, b as y: body   (a parenthesised list of items is not supported)
+-- True when the '(' at the current token opens a parenthesised list of with-items (Python 3.10+):
+-- its matching ')' must be followed by ':' and, at its own level, it must hold an `as` or a comma.
+-- `with (a, b) as x:` (a tuple) and `with (a):` / `with (x for x in y):` (plain expressions) are not
+-- this form, so they keep going through the ordinary expression path.
+function Parser:atParenthesizedWith()
+	if not self:isOp("(") then
+		return false
+	end
+	local depth = 0
+	local offset = 0
+	local sawSeparator = false
+	while true do
+		local token = self:peek(offset)
+		if token.type == "EOF" then
+			return false
+		end
+		if token.type == "OP" then
+			local value = token.value
+			if value == "(" or value == "[" or value == "{" then
+				depth += 1
+			elseif value == ")" or value == "]" or value == "}" then
+				depth -= 1
+				if depth == 0 then
+					return sawSeparator and self:isOp(":", offset + 1)
+				end
+			elseif value == "," and depth == 1 then
+				sawSeparator = true
+			end
+		elseif token.type == "KEYWORD" and token.value == "as" and depth == 1 then
+			sawSeparator = true
+		end
+		offset += 1
+	end
+end
+
+function Parser:parseWithItem()
+	local context = self:parseExpression()
+	local target = nil
+	if self:accept("KEYWORD", "as") then
+		local token = self:peek()
+		target = self:parseExpression()
+		self:checkTarget(target, token)
+	end
+	return { context = context, target = target }
+end
+
+-- with a as x, b as y: body
+-- with (a as x, b as y,): body      (parenthesised items, trailing comma allowed)
 function Parser:parseWith()
 	local start = self:next()
 	local items = {}
-	repeat
-		local context = self:parseExpression()
-		local target = nil
-		if self:accept("KEYWORD", "as") then
-			local token = self:peek()
-			target = self:parseExpression()
-			self:checkTarget(target, token)
-		end
-		table.insert(items, { context = context, target = target })
-	until not self:accept("OP", ",")
+	if self:atParenthesizedWith() then
+		self:next() -- (
+		repeat
+			table.insert(items, self:parseWithItem())
+		until not self:accept("OP", ",") or self:isOp(")")
+		self:expect("OP", ")")
+	else
+		repeat
+			table.insert(items, self:parseWithItem())
+		until not self:accept("OP", ",")
+	end
 	return AST.node("With", start, { items = items, body = self:parseBlock("'with' statement") })
 end
 
