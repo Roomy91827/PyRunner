@@ -69,6 +69,10 @@ end
 ---------------------------------------------------------------- text conversion
 
 local function represent(value, seen, quoted)
+	if type(value) == "function" then
+		if py.iteratorReprs[value] then return py.iteratorReprs[value]() end
+		if py.iterators[value] then return "<" .. py.iterators[value] .. " object>" end
+	end
 	if value == NONE then
 		return "None"
 	end
@@ -966,6 +970,8 @@ py.functionNames = setmetatable({}, { __mode = "k" }) -- function -> __name__, f
 -- and the functions that create them: function -> qualified type name.
 py.subtypes = setmetatable({}, { __mode = "k" })
 py.typeNames = setmetatable({}, { __mode = "k" })
+py.iterators = setmetatable({}, { __mode = "k" }) -- iterator function -> kind
+py.iteratorReprs = setmetatable({}, { __mode = "k" }) -- iterator function -> its own repr()
 py.TupleMeta = TupleMeta
 function py.isDict(value)
 	return type(value) == "table" and getmetatable(value) == DictMeta
