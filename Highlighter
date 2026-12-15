@@ -572,7 +572,8 @@ function Highlighter.analyze(Source)
 					for _, Part in Token.value do
 						if Part.kind == "expr" and Lines[Part.line] then
 							local Start = Starts[Part.line] + byteColumn(Lines[Part.line], Part.col) - 1
-							paint(Start, Start + #Part.source - 1, nil)
+							-- extent also covers the = of f"{value=}", which is code, not text.
+							paint(Start, Start + (Part.extent or #Part.source) - 1, nil)
 
 							local Ok, Inner = pcall(Lexer.tokenize, Part.source, {
 								line = Part.line, col = Part.col, expression = true,
