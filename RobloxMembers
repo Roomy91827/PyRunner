@@ -1,0 +1,273 @@
+-- Works out which Roblox object is in front of a dot and lists what it has.
+-- Members come from ReflectionService, so there are no lists to keep up to date.
+
+local ReflectionService = game:GetService("ReflectionService")
+
+local RobloxMembers = {}
+
+local NAME = "[%a_][%w_]*"
+local SIGNAL = { "Connect", "ConnectParallel", "Once", "Wait" }
+
+-- A value is { inst = Instance?, class = string } or { signal = true }.
+local function of(Object)
+	return { inst = Object, class = Object.ClassName }
+end
+
+local Classes = {}
+
+local function classInfo(Class)
+	if Classes[Class] == nil then
+		local Ok, Info = pcall(function()
+			local Result = { members = {}, groups = {} }
+			local Owners = {}
+
+			local function add(List, Kind, Permit)
+				for _, Member in List do
+					-- Skip what scripts cannot use, deprecated names and old lowercase ones.
+					if Member.Permits[Permit] ~= nil
+						and not (Member.Display and Member.Display.DeprecationMessage)
+						and string.match(Member.Name, "^%u") then
+						Result.members[Member.Name] = { kind = Kind, type = Member.Type or Member.ReturnType }
+						Owners[Member.Owner] = Owners[Member.Owner] or {}
+						table.insert(Owners[Member.Owner], Member.Name)
+					end
+				end
+			end
+
+			add(ReflectionService:GetPropertiesOfClass(Class), "property", "Read")
+			add(ReflectionService:GetMethodsOfClass(Class), "method", "Call")
+			add(ReflectionService:GetEventsOfClass(Class), "event", "Listen")
+
+			-- The class's own members first, then each parent class's.
+			local function take(Owner)
+				if Owners[Owner] then
+					table.insert(Result.groups, Owners[Owner])
+					Owners[Owner] = nil
+				end
+			end
+
+			local Current = Class
+			while Current do
+				take(Current)
+				-- GetClass returns nothing for some classes, such as Player.
+				local Data = ReflectionService:GetClass(Current)
+				Current = Data and Data.Superclass
+			end
+			for Owner in Owners do
+				if Owner ~= "Instance" and Owner ~= "Object" then
+					take(Owner)
+				end
+			end
+			take("Instance")
+			take("Object")
+
+			return if next(Result.members) then Result else nil
+		end)
+		Classes[Class] = (Ok and Info) or false
+	end
+	return Classes[Class] or nil
+end
+
+local function child(Object, Name)
+	if not Object then
+		return nil
+	end
+	local Ok, Found = pcall(Object.FindFirstChild, Object, Name)
+	return if Ok then Found else nil
+end
+
+-- Splits the chain that ends Text, e.g. game.GetService("Players").LocalPlayer
+local function parse(Text)
+	local Steps = {}
+	local Index = #Text
+
+	while Index > 0 do
+		local Args = nil
+
+		if string.sub(Text, Index, Index) == ")" then
+			local Depth, Close = 0, Index
+			while Index > 0 do
+				local Char = string.sub(Text, Index, Index)
+				Depth += if Char == ")" then 1 elseif Char == "(" then -1 else 0
+				if Depth == 0 then
+					break
+				end
+				Index -= 1
+			end
+			Args = string.sub(Text, Index + 1, Close - 1)
+			Index -= 1
+		end
+
+		local Head = string.sub(Text, 1, Index)
+		local Start = string.find(Head, NAME .. "$")
+		if not Start then
+			return nil
+		end
+
+		table.insert(Steps, 1, { name = string.sub(Head, Start), args = Args })
+		Index = Start - 1
+
+		if string.sub(Text, Index, Index) ~= "." then
+			return Steps
+		end
+		Index -= 1
+	end
+
+	return nil
+end
+
+local resolve
+
+-- The last "name = value" or "for name in value:" above the cursor.
+local function definition(Name, Lines)
+	for Index = #Lines, 1, -1 do
+		local Line = Lines[Index]
+		local Value = string.match(Line, "^%s*" .. Name .. "%s*=%s*([^=].*)$")
+			or string.match(Line, "^%s*" .. Name .. "%s*:%s*[%w_%.]+%s*=%s*(.+)$")
+		if Value then
+			return Value, false, Index
+		end
+		Value = string.match(Line, "^%s*for%s+" .. Name .. "%s+in%s+(.-)%s*:")
+		if Value then
+			return Value, true, Index
+		end
+	end
+	return nil
+end
+
+local function call(Value, Step)
+	local Literal = string.match(Step.args, "^%s*[\"']([^\"']*)[\"']")
+	local Method = Step.name
+
+	if Literal then
+		if Method == "GetService" then
+			local Ok, Service = pcall(game.FindService, game, Literal)
+			return if Ok and Service then of(Service) else { class = Literal }
+		elseif Method == "FindFirstChild" or Method == "WaitForChild" then
+			local Found = child(Value.inst, Literal)
+			if Found then
+				return of(Found)
+			end
+			-- Not there yet: a name like "Humanoid" is usually also its class.
+			return { class = if classInfo(Literal) then Literal else "Instance" }
+		elseif string.match(Method, "^FindFirst%a+OfClass$") or string.match(Method, "^FindFirst%a+WhichIsA$") then
+			return { class = Literal }
+		end
+	end
+
+	if Method == "Clone" then
+		return { class = Value.class }
+	end
+
+	local Info = classInfo(Value.class)
+	local Member = Info and Info.members[Method]
+	local Type = Member and Member.kind == "method" and Member.type
+	if Type and Type.InstanceType then
+		-- A list of instances is only useful as the thing a for loop walks over.
+		return { class = Type.InstanceType, many = Type.ScriptType == "Instances" }
+	end
+	return nil
+end
+
+local function access(Value, Name)
+	local Info = classInfo(Value.class)
+	local Member = Info and Info.members[Name]
+
+	if Member and Member.kind == "event" then
+		return { signal = true }
+	elseif Member and Member.kind == "property" then
+		local Class = Member.type and Member.type.InstanceType
+		if not Class then
+			return nil
+		end
+		if Value.inst then
+			local Ok, Object = pcall(function()
+				return Value.inst[Name]
+			end)
+			if Ok and typeof(Object) == "Instance" then
+				return of(Object)
+			end
+		end
+		return { class = Class }
+	end
+
+	local Found = child(Value.inst, Name)
+	return if Found then of(Found) else nil
+end
+
+function resolve(Steps, Lines, Depth)
+	if not Steps or Depth > 8 then
+		return nil
+	end
+
+	local Root = Steps[1]
+	local Value, First = nil, 2
+
+	local Expression, Loop, At = definition(Root.name, Lines)
+	if Expression and not Root.args then
+		Expression = string.gsub(Expression, "%s+$", "")
+		Value = resolve(parse(Expression), table.move(Lines, 1, At - 1, 1, {}), Depth + 1)
+		if Value and Loop then
+			Value = if Value.many then { class = Value.class } else nil
+		end
+	elseif Root.name == "game" then
+		Value = of(game)
+	elseif Root.name == "workspace" then
+		Value = of(workspace)
+	elseif Root.name == "Instance" and Steps[2] and Steps[2].name == "new" and Steps[2].args then
+		local Class = string.match(Steps[2].args, "^%s*[\"'](" .. NAME .. ")[\"']")
+		Value, First = Class and { class = Class }, 3
+	end
+
+	for Index = First, #Steps do
+		local Step = Steps[Index]
+		if not Value or Value.many or Value.signal then
+			return nil
+		end
+		Value = if Step.args then call(Value, Step) else access(Value, Step.name)
+	end
+
+	return Value
+end
+
+-- Head is the current line up to and including the dot; Above is the code before
+-- that line. Returns lists of names (best first), or nil if the object is unknown.
+function RobloxMembers.lists(Head, Above)
+	local Value = resolve(parse(string.sub(Head, 1, -2)), string.split(Above, "\n"), 0)
+	if not Value or Value.many then
+		return nil
+	end
+	if Value.signal then
+		return { SIGNAL }
+	end
+
+	local Lists = {}
+
+	if Value.inst then
+		local Children = {}
+		for _, Object in Value.inst:GetChildren() do
+			pcall(function()
+				if string.match(Object.Name, "^" .. NAME .. "$") then
+					table.insert(Children, Object.Name)
+				end
+			end)
+		end
+		local Info = classInfo(Value.class)
+		-- game has dozens of internal services, so its methods come first there.
+		if Value.inst == game and Info then
+			table.move(Info.groups, 1, #Info.groups, 1, Lists)
+			table.insert(Lists, Children)
+			return Lists
+		end
+		table.insert(Lists, Children)
+	end
+
+	local Info = classInfo(Value.class)
+	if Info then
+		table.move(Info.groups, 1, #Info.groups, #Lists + 1, Lists)
+	end
+
+	return if #Lists > 0 then Lists else nil
+end
+
+return RobloxMembers
