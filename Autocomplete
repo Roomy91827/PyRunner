@@ -113,7 +113,7 @@ function Autocomplete.suggest(Text, Cursor)
 	local Prefix = string.match(Line, "[%a_][%w_]*$") or ""
 	local Head = string.sub(Line, 1, #Line - #Prefix)
 
-	-- Inside quotes: GetService(""), Instance.new(""), FindFirstChild(""), IsA("")
+	-- Inside quotes: GetService(""), Instance.new(""), FindFirstChild(""), IsA(""), game[""]
 	local Suffix = ""
 	local Strings = nil
 	local Quote, QuoteAt = openString(Line)
@@ -126,10 +126,17 @@ function Autocomplete.suggest(Text, Cursor)
 			Receiver, Method = "", string.match(Call, "([%a_][%w_]*)%s*%(%s*$")
 		end
 
-		if Method then
+		-- A quote right after a bracket is a subscript: game[""], x[""]
+		local Bracket = string.match(Call, "^(.-)%[%s*$")
+
+		if Method or Bracket then
 			local Above = Folding.expand(string.sub(Before, 1, #Before - #Line))
 			Above = string.gsub(Above, "[ \t]+#[^\n\"']*", "")
-			Strings = RobloxMembers.argument(Method, Receiver, Above)
+			if Bracket then
+				Strings = RobloxMembers.subscript(Bracket, Above)
+			else
+				Strings = RobloxMembers.argument(Method, Receiver, Above)
+			end
 		end
 
 		if not Strings then
