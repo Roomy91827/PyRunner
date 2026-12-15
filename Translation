@@ -1,9 +1,9 @@
 --[[
 	TranslationModule: the single entry point for running Python.
 
-	Python is executed by the Interpreter (the parsed program is walked directly). There is no
-	Python -> Luau translation and no loadstring, so the client and the server run code the same way.
-	The old translate-and-loadstring path is archived in ServerStorage.PythonArchive.
+	Python is executed by the Interpreter (the parsed program is walked directly), with no
+	loadstring, so the client and the server run code the same way. LuauGenerator only produces
+	text for the Lua preview; it shares the Lexer, Parser and Analyzer with Check.
 
 	local handle = TranslationModule.start(source, {
 		output = function(line) end,            -- called for every printed line
@@ -15,19 +15,24 @@
 	local result = TranslationModule.Check(source)   -- parses and analyzes without running
 	result.Success  -- boolean
 	result.Results  -- { { Type = "Error", ErrorType, Message, Line, Column, Text } }
+
+	local translated = TranslationModule.TranslatePythonToLua(source)   -- never runs anything
+	translated.Success, translated.Code (nil on failure), translated.Results (as for Check)
 ]]
 local AST = require(script.AST)
 local Lexer = require(script.Lexer)
 local Parser = require(script.Parser)
 local Analyzer = require(script.Analyzer)
 local Interpreter = require(script.Interpreter)
+local LuauGenerator = require(script.LuauGenerator)
 
 local TranslationModule = {}
 
 TranslationModule.start = Interpreter.start
 TranslationModule.Run = Interpreter.start
 
-function TranslationModule.Check(sourceCode)
+-- The shared front end: parse and analyze, then optionally hand the result to `consume`.
+local function frontEnd(sourceCode, consume)
 	local results = {}
 	local lines = {}
 
@@ -61,7 +66,10 @@ function TranslationModule.Check(sourceCode)
 				push(p.ErrorType, p.Message, p.Line, p.Column)
 			end,
 		}
-		Analyzer.analyze(module, diagnostics)
+		local analysis = Analyzer.analyze(module, diagnostics)
+		if consume and #results == 0 then
+			consume(module, analysis, push)
+		end
 	end)
 
 	if not ok then
@@ -75,8 +83,22 @@ function TranslationModule.Check(sourceCode)
 	return { Success = #results == 0, Results = results }
 end
 
-function TranslationModule.TranslatePythonToLua()
-	error("TranslatePythonToLua was removed: Python now runs on the Interpreter. "
-		.. "The old path is archived in ServerStorage.PythonArchive.", 2)
+function TranslationModule.Check(sourceCode)
+	return frontEnd(sourceCode)
 end
+
+-- root: optional Luau expression for the PyRunner gui that the generated code requires from.
+function TranslationModule.TranslatePythonToLua(sourceCode, root)
+	local code
+	local result = frontEnd(sourceCode, function(module, analysis, push)
+		local generated, errors = LuauGenerator(module, analysis, Interpreter.libraries(), root)
+		for _, problem in errors do
+			push(problem.ErrorType, problem.Message, problem.Line, problem.Column)
+		end
+		code = generated
+	end)
+	result.Code = if result.Success then code else nil
+	return result
+end
+
 return TranslationModule
