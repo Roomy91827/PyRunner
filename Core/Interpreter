@@ -2880,7 +2880,8 @@ local function newState(options)
 				if p.kind == "text" then table.insert(parts, p.value)
 				else
 					local v = evaluate(p.expression, scope)
-					if model.hasMethod(v, "__format__") then
+					if p.repr then table.insert(parts, reprValue(v)) -- f"{x=}"
+					elseif model.hasMethod(v, "__format__") then
 						table.insert(parts, globals.format(v, p.spec))
 					elseif p.spec then
 						sized(tonumber(string.match(p.spec, "%d+")) or 0, 1000)
