@@ -1,0 +1,107 @@
+-- The "View Luau" window. It covers the console and shows a read-only translation.
+-- It only asks TranslationModule for Luau and displays the answer; it never translates or runs code.
+local TranslationModule = require(script.Parent.TranslationModule)
+
+local REFRESH = 0.4 -- seconds between checks for edits
+local LIMIT = 16000 -- a TextBox shows about 16,384 characters
+
+local Preview = {}
+local Current
+
+function Preview.close()
+	if Current then
+		Current:Destroy()
+		Current = nil
+	end
+end
+
+local function describe(Results)
+	local Lines = { "Could not translate:" }
+	for _, Problem in Results do
+		table.insert(Lines, `{Problem.ErrorType} (line {Problem.Line}, column {Problem.Column}): {Problem.Message}`)
+	end
+	return table.concat(Lines, "\n")
+end
+
+-- GetSource returns the Python in front of the user, or nil when there is none.
+function Preview.open(Console, GetSource, OnRun)
+	Preview.close()
+
+	local function make(Class, Parent, Props)
+		local Object = Instance.new(Class)
+		for Key, Value in Props do
+			Object[Key] = Value
+		end
+		Object.Parent = Parent
+		return Object
+	end
+
+	local Window = make("Frame", Console.Parent, {
+		Name = "LuauPreview", Active = true, ZIndex = 30, BorderSizePixel = 0,
+		BackgroundColor3 = Color3.fromRGB(24, 24, 28),
+		AnchorPoint = Console.AnchorPoint, Position = Console.Position, Size = Console.Size,
+	})
+	Current = Window
+
+	local function button(Text, X, Width, Color)
+		return make("TextButton", Window, {
+			Name = Text, Text = Text, ZIndex = 31, BorderSizePixel = 0, TextScaled = true,
+			Font = Enum.Font.Code, BackgroundColor3 = Color, TextColor3 = Color3.new(1, 1, 1),
+			Position = UDim2.fromScale(X, 0), Size = UDim2.fromScale(Width, 0.08),
+		})
+	end
+
+	make("TextLabel", Window, {
+		Text = " Luau preview (Run executes your Python)", ZIndex = 31, TextScaled = true,
+		Font = Enum.Font.Code, BackgroundTransparency = 1, TextColor3 = Color3.fromRGB(180, 180, 190),
+		TextXAlignment = Enum.TextXAlignment.Left, Size = UDim2.fromScale(0.7, 0.08),
+	})
+	button("Close", 0.85, 0.15, Color3.fromRGB(80, 80, 90)).Activated:Connect(Preview.close)
+	local Run = button("Run", 0.7, 0.15, Color3.fromRGB(40, 130, 70))
+	Run.Activated:Connect(function()
+		Preview.close()
+		OnRun()
+	end)
+
+	local Scroll = make("ScrollingFrame", Window, {
+		Name = "Scroll", ZIndex = 31, BorderSizePixel = 0, BackgroundTransparency = 1,
+		Position = UDim2.fromScale(0, 0.09), Size = UDim2.fromScale(1, 0.91),
+		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.XY,
+	})
+	local Box = make("TextBox", Scroll, {
+		Name = "Code", Text = "", ZIndex = 32,
+		TextEditable = false, ClearTextOnFocus = false, MultiLine = true,
+		Font = Enum.Font.Code, TextSize = 15, BackgroundTransparency = 1,
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+		AutomaticSize = Enum.AutomaticSize.XY, Size = UDim2.fromScale(1, 1),
+	})
+
+	local function show(Source)
+		local Ok, Result = pcall(TranslationModule.TranslatePythonToLua, Source)
+		local Success = Ok and Result.Success
+		local Text = if not Ok then "Could not translate:\n" .. tostring(Result)
+			elseif Success then Result.Code
+			else describe(Result.Results)
+		if #Text > LIMIT then
+			Text = string.sub(Text, 1, LIMIT) .. "\n-- (preview cut off here)"
+		end
+		Box.Text = (string.gsub(Text, "\t", "    "))
+		Box.TextColor3 = if Success then Color3.fromRGB(230, 230, 235) else Color3.fromRGB(255, 120, 120)
+		Run.Visible = Success == true
+	end
+
+	local Shown = GetSource() or ""
+	show(Shown)
+	task.spawn(function()
+		while Current == Window do
+			task.wait(REFRESH)
+			local Source = GetSource() or ""
+			if Current == Window and Source ~= Shown then
+				Shown = Source
+				show(Source)
+			end
+		end
+	end)
+end
+
+return Preview
