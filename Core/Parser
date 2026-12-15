@@ -1144,7 +1144,7 @@ function Parser:parseStrings()
 					if not sub:check("EOF") then
 						sub:fail("invalid expression in f-string")
 					end
-					table.insert(parts, { kind = "field", expression = expression, spec = part.spec, line = part.line, col = part.col })
+					table.insert(parts, { kind = "field", expression = expression, spec = part.spec, repr = part.repr, line = part.line, col = part.col })
 				end
 			end
 		end
