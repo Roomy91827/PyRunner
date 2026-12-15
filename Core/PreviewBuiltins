@@ -1,0 +1,712 @@
+-- PreviewBuiltins: Python built-ins for the Luau that the preview generates. Run does not use
+-- this module; the Interpreter has its own versions.
+local TranslationModule = script.Parent
+local py = require(TranslationModule.Runtime)
+local Numbers = require(TranslationModule.Numbers)
+local builtins = require(TranslationModule.PythonLibraries.builtins)
+
+local B = {}
+
+-- Text printed with end= that has not reached a newline yet.
+local pending = ""
+
+local function fail(message)
+	error(message, 0)
+end
+
+local function iteratorOf(kind, nextItem)
+	py.iterators[nextItem] = kind
+	return nextItem
+end
+
+-- Items in stored form (None stays as the sentinel).
+local function items(value)
+	local result = {}
+	for _, item in py.iter(value) do
+		table.insert(result, py.store(item))
+	end
+	return result
+end
+
+------------------------------------------------------------ input
+-- Shows a small prompt box and yields until Enter is pressed. Client only.
+function B.input(...)
+	if select("#", ...) > 1 then fail("TypeError: input expected at most 1 argument") end
+	local prompt = pending .. (if select("#", ...) == 1 then builtins.str((...)) else "")
+	pending = ""
+	local player = game:GetService("Players").LocalPlayer
+	if not player then fail("RuntimeError: input() needs a LocalScript") end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "PythonInput"
+	gui.ResetOnSpawn = false
+	gui.DisplayOrder = 1000
+
+	local function make(class, position, size, text)
+		local object = Instance.new(class)
+		object.Position, object.Size, object.Text = position, size, text
+		object.Font = Enum.Font.Code
+		object.TextSize = 16
+		object.TextXAlignment = Enum.TextXAlignment.Left
+		object.BorderSizePixel = 0
+		object.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+		object.TextColor3 = Color3.fromRGB(230, 230, 235)
+		object.Parent = gui
+		return object
+	end
+	local label = make("TextLabel", UDim2.new(0.5, -200, 0.5, -40), UDim2.fromOffset(400, 40), prompt)
+	label.TextWrapped = true
+	local box = make("TextBox", UDim2.new(0.5, -200, 0.5, 0), UDim2.fromOffset(400, 32), "")
+	box.ClearTextOnFocus = false
+	box.PlaceholderText = "Type here and press Enter"
+	gui.Parent = player:WaitForChild("PlayerGui")
+
+	local answer
+	local connection = box.FocusLost:Connect(function(enterPressed)
+		if enterPressed then answer = box.Text end
+	end)
+	task.defer(function() box:CaptureFocus() end)
+	while answer == nil and gui.Parent do task.wait() end
+	connection:Disconnect()
+	gui:Destroy()
+	if answer == nil then fail("EOFError: the input box was closed") end
+	print(prompt .. answer)
+	return answer
+end
+
+------------------------------------------------------------ ordering
+local function lessThan(a, b)
+	if Numbers.isNumeric(a) and Numbers.isNumeric(b) then return Numbers.compare(a, b) == -1 end
+	if type(a) == "string" and type(b) == "string" then return a < b end
+	if (py.isTuple(a) and py.isTuple(b)) or (builtins.isinstance(a, builtins.list) and builtins.isinstance(b, builtins.list)) then
+		for i = 1, math.min(#a, #b) do
+			local x, y = py.load(a[i]), py.load(b[i])
+			if lessThan(x, y) then return true end
+			if lessThan(y, x) then return false end
+		end
+		return #a < #b
+	end
+	return fail("TypeError: these values cannot be ordered")
+end
+
+-- options: { key = function, reverse = bool }
+function B.sorted(iterable, options)
+	options = options or {}
+	local reverse = py.truthy(options.reverse)
+	local entries = {}
+	for i, stored in items(iterable) do
+		local key = py.load(stored)
+		if options.key then key = options.key(key) end
+		entries[i] = { value = stored, key = key, index = i }
+	end
+	table.sort(entries, function(first, second)
+		local a, b = first, second
+		if reverse then a, b = second, first end
+		if lessThan(a.key, b.key) then return true end
+		if lessThan(b.key, a.key) then return false end
+		return first.index < second.index -- stable
+	end)
+	local result = {}
+	for i, entry in entries do result[i] = entry.value end
+	return py.newList(result)
+end
+
+-- min/max with key= or default=; `values` are the positional arguments.
+local function extreme(name, better, options, ...)
+	local count = select("#", ...)
+	local list = if count == 1 then items((...)) else { ... }
+	if count > 1 then count = select("#", ...) else count = #list end
+	if count == 0 then
+		if options.hasDefault then return options.default end
+		fail("ValueError: " .. name .. "() arg is an empty sequence")
+	end
+	local best, bestKey
+	for i = 1, count do
+		local value = py.load(list[i])
+		local key = value
+		if options.key then key = options.key(value) end
+		if i == 1 or better(key, bestKey) then best, bestKey = value, key end
+	end
+	return best
+end
+function B.minWith(options, ...) return extreme("min", lessThan, options, ...) end
+function B.maxWith(options, ...) return extreme("max", function(a, b) return lessThan(b, a) end, options, ...) end
+
+------------------------------------------------------------ iterators
+function B.iter(value)
+	if type(value) == "function" and py.iterators[value] then return value end
+	local list, position = items(value), 0
+	return iteratorOf("iterator", function()
+		position += 1
+		return list[position]
+	end)
+end
+
+function B.next(iterator, ...)
+	if type(iterator) ~= "function" or not py.iterators[iterator] then fail("TypeError: object is not an iterator") end
+	local item = iterator()
+	if item == nil then
+		if select("#", ...) > 0 then return (...) end
+		fail("StopIteration")
+	end
+	return py.load(item)
+end
+
+function B.reversed(value)
+	local list = items(value)
+	local position = #list + 1
+	return iteratorOf("reversed", function()
+		position -= 1
+		return list[position]
+	end)
+end
+
+local function zipped(strict, ...)
+	local sources = {}
+	for i = 1, select("#", ...) do sources[i] = B.iter((select(i, ...))) end
+	local finished = #sources == 0
+	return iteratorOf("zip", function()
+		if finished then return nil end
+		local row = {}
+		for i, source in sources do
+			local item = source()
+			if item == nil then
+				finished = true
+				if strict then
+					if i > 1 then fail("ValueError: zip() argument " .. i .. " is shorter than the arguments before it") end
+					for j = 2, #sources do
+						if sources[j]() ~= nil then fail("ValueError: zip() argument " .. j .. " is longer than argument 1") end
+					end
+				end
+				return nil
+			end
+			row[i] = item
+		end
+		row.n = #sources
+		return py.newTuple(row)
+	end)
+end
+function B.zip(...) return zipped(false, ...) end
+function B.zipWith(options, ...) return zipped(py.truthy(options.strict), ...) end
+
+function B.map(f, ...)
+	local count = select("#", ...)
+	if count == 0 then fail("TypeError: map() must have at least two arguments.") end
+	local sources = {}
+	for i = 1, count do sources[i] = B.iter((select(i, ...))) end
+	local finished = false
+	return iteratorOf("map", function()
+		if finished then return nil end
+		local args = {}
+		for i, source in sources do
+			local item = source()
+			if item == nil then
+				finished = true
+				return nil
+			end
+			args[i] = py.load(item)
+		end
+		return py.store((f(table.unpack(args, 1, count))))
+	end)
+end
+
+function B.filter(f, iterable)
+	local source = B.iter(iterable)
+	return iteratorOf("filter", function()
+		while true do
+			local item = source()
+			if item == nil then return nil end
+			local value = py.load(item)
+			if f ~= nil then value = f(value) end
+			if py.truthy(value) then return item end
+		end
+	end)
+end
+
+function B.any(iterable)
+	for _, item in items(iterable) do
+		if py.truthy(py.load(item)) then return true end
+	end
+	return false
+end
+
+function B.all(iterable)
+	for _, item in items(iterable) do
+		if not py.truthy(py.load(item)) then return false end
+	end
+	return true
+end
+
+------------------------------------------------------------ numbers and text
+function B.round(x, digits)
+	if not Numbers.isNumeric(x) then fail("TypeError: round() needs a number") end
+	if Numbers.isBig(x) or (type(x) == "number" and x % 1 == 0) then return Numbers.roundInteger(x, digits) end
+	local value = Numbers.toNumber(x)
+	local scale = 10 ^ (digits or 0)
+	local scaled = value * scale
+	if scaled ~= scaled or math.abs(scaled) == math.huge then
+		if digits == nil then fail("ValueError: cannot convert float to integer") end
+		return x
+	end
+	local rounded = math.floor(scaled + 0.5)
+	if rounded - scaled == 0.5 and rounded % 2 == 1 then rounded -= 1 end -- banker's rounding
+	if digits == nil then return Numbers.integer(rounded) end
+	if Numbers.isFloat(x) then return Numbers.float(rounded / scale) end
+	return Numbers.integer(rounded / scale)
+end
+
+function B.divmod(a, b)
+	return py.newTuple({ Numbers.arithmetic("//", a, b), Numbers.arithmetic("%", a, b) })
+end
+
+function B.pow(base, exponent, modulus)
+	if modulus == nil then return Numbers.arithmetic("**", base, exponent) end
+	local e = Numbers.toNumber(exponent)
+	if e < 0 or e % 1 ~= 0 then fail("ValueError: pow() with a modulus needs a non-negative integer exponent") end
+	local result = Numbers.arithmetic("%", 1, modulus)
+	base = Numbers.arithmetic("%", base, modulus)
+	while e > 0 do
+		if e % 2 == 1 then result = Numbers.arithmetic("%", Numbers.arithmetic("*", result, base), modulus) end
+		base = Numbers.arithmetic("%", Numbers.arithmetic("*", base, base), modulus)
+		e //= 2
+	end
+	return result
+end
+
+function B.ord(character)
+	if type(character) ~= "string" or utf8.len(character) ~= 1 then fail("TypeError: ord() expected a character") end
+	return utf8.codepoint(character)
+end
+
+function B.chr(code)
+	return utf8.char(Numbers.toNumber(code))
+end
+
+function B.repr(value)
+	if type(value) == "string" then
+		return (string.sub(tostring(py.newList({ value })), 2, -2))
+	end
+	local meta = type(value) == "table" and getmetatable(value)
+	local class = meta and meta.__pyclass
+	if class and class.__repr__ then return class.__repr__(value) end
+	return builtins.str(value)
+end
+
+function B.format(value, spec)
+	if spec == nil or spec == "" then return builtins.str(value) end
+	return py.format(value, spec)
+end
+
+function B.callable(value)
+	if type(value) == "function" then return py.iterators[value] == nil end
+	local meta = type(value) == "table" and getmetatable(value)
+	return meta ~= nil and meta ~= false and meta.__call ~= nil
+end
+
+------------------------------------------------------------ print with end=
+function B.print(separator, ending, ...)
+	local parts = {}
+	for i = 1, select("#", ...) do parts[i] = builtins.str((select(i, ...))) end
+	local lines = string.split(pending .. table.concat(parts, separator or " ") .. (ending or "\n"), "\n")
+	pending = table.remove(lines)
+	for _, line in lines do print(line) end
+end
+
+function B.flush()
+	if pending ~= "" then print(pending) pending = "" end
+end
+
+------------------------------------------------------------ classes
+local classes = setmetatable({}, { __mode = "k" }) -- class -> { name, base, members }
+local fields = setmetatable({}, { __mode = "k" }) -- instance -> attributes (None is stored)
+local wrappers = setmetatable({}, { __mode = "k" }) -- property / staticmethod / classmethod
+
+local function wrap(kind, data)
+	data.kind = kind
+	wrappers[data] = true
+	return data
+end
+
+function B.property(fget, fset, fdel)
+	local property = wrap("property", { fget = fget, fset = fset, fdel = fdel })
+	property.setter = function(f) return B.property(fget, f, fdel) end
+	property.deleter = function(f) return B.property(fget, fset, f) end
+	return property
+end
+function B.staticmethod(f) return wrap("static", { f = f }) end
+function B.classmethod(f) return wrap("classmethod", { f = f }) end
+
+local function lookup(class, name)
+	while class do
+		local info = classes[class]
+		local value = info.members[name]
+		if value ~= nil then return value end
+		class = info.base
+	end
+	return nil
+end
+
+local function bind(f, first)
+	return function(...) return f(first, ...) end
+end
+
+-- How a class member looks from `object` (nil when read on the class itself).
+local function resolve(member, object, class)
+	if member == py.NONE then return nil end
+	if type(member) == "table" and wrappers[member] then
+		if member.kind == "static" then return member.f end
+		if member.kind == "classmethod" then return bind(member.f, class) end
+		if object == nil then return member end
+		return member.fget(object)
+	end
+	if object ~= nil and type(member) == "function" then return bind(member, object) end
+	return member
+end
+
+local function missing(class, name)
+	if type(name) == "string" and string.sub(name, 1, 2) == "__" then return nil end
+	fail("AttributeError: '" .. classes[class].name .. "' object has no attribute '" .. tostring(name) .. "'")
+end
+
+function B.newClass(name, base)
+	local class = {}
+	local info = { name = name, base = base, members = {} }
+	classes[class] = info
+
+	local function text(object, first, second)
+		local method = lookup(class, first) or lookup(class, second)
+		return if method then method(object) else "<" .. name .. " object>"
+	end
+	local instance = { __pyclass = class }
+	instance.__index = function(object, key)
+		if key == "__class__" then return class end
+		local member = lookup(class, key)
+		if not (type(member) == "table" and wrappers[member] and member.kind == "property") then
+			local own = fields[object][key]
+			if own ~= nil then return py.load(own) end
+		end
+		if member == nil then return missing(class, key) end
+		return resolve(member, object, class)
+	end
+	instance.__newindex = function(object, key, value)
+		local member = lookup(class, key)
+		if type(member) == "table" and wrappers[member] and member.kind == "property" then
+			if not member.fset then fail("AttributeError: property '" .. key .. "' has no setter") end
+			member.fset(object, value)
+			return
+		end
+		fields[object][key] = py.store(value)
+	end
+	instance.__tostring = function(object) return text(object, "__str__", "__repr__") end
+	instance.__pyrepr = function(object) return text(object, "__repr__", "__repr__") end
+
+	return setmetatable(class, {
+		__index = function(_, key)
+			if key == "__name" or key == "__name__" then return name end
+			if key == "__parent" or key == "__base" then return base end
+			local member = lookup(class, key)
+			if member == nil then return missing(class, key) end
+			return resolve(member, nil, class)
+		end,
+		__newindex = function(_, key, value) info.members[key] = py.store(value) end,
+		__call = function(_, ...)
+			local object = setmetatable({}, instance)
+			fields[object] = {}
+			local init = lookup(class, "__init__")
+			if init then
+				init(object, ...)
+			elseif select("#", ...) > 0 then
+				fail("TypeError: " .. name .. "() takes no arguments")
+			end
+			return object
+		end,
+		__tostring = function() return "<class '" .. name .. "'>" end,
+	})
+end
+
+function B.super(owner, self, name)
+	local member = lookup(classes[owner].base, name)
+	if member == nil then
+		if name == "__init__" then return function() end end
+		fail("AttributeError: 'super' object has no attribute '" .. name .. "'")
+	end
+	if type(member) == "table" and wrappers[member] and member.kind == "classmethod" then
+		return bind(member.f, if classes[self] then self else self.__class__)
+	end
+	if type(member) == "function" then return bind(member, self) end
+	return resolve(member, self, owner)
+end
+
+------------------------------------------------------------ attributes and types
+function B.getattr(object, name, ...)
+	local ok, result = pcall(function() return object[name] end)
+	if ok and (result ~= nil or classes[object] or fields[object] or typeof(object) == "Instance") then return result end
+	if select("#", ...) > 0 then return (...) end
+	if ok then fail("AttributeError: no attribute '" .. tostring(name) .. "'") end
+	error(result, 0)
+end
+
+function B.hasattr(object, name)
+	local ok, result = pcall(function() return object[name] end)
+	return ok and (result ~= nil or classes[object] ~= nil or fields[object] ~= nil)
+end
+
+function B.setattr(object, name, value)
+	object[name] = value
+end
+
+function B.delattr(object, name)
+	local own = fields[object]
+	if own then
+		if own[name] == nil then fail("AttributeError: " .. tostring(name)) end
+		own[name] = nil
+	elseif classes[object] and classes[object].members[name] ~= nil then
+		classes[object].members[name] = nil
+	else
+		fail("AttributeError: cannot delete attribute '" .. tostring(name) .. "'")
+	end
+end
+
+local typeClasses = {}
+local function typeClass(name)
+	typeClasses[name] = typeClasses[name] or B.newClass(name)
+	return typeClasses[name]
+end
+
+function B.type(value)
+	if value == nil or value == py.NONE then return typeClass("NoneType") end
+	if classes[value] then return typeClass("type") end
+	local meta = type(value) == "table" and getmetatable(value)
+	if meta and meta.__pyclass then return meta.__pyclass end
+	for _, kind in { builtins.bool, builtins.str, builtins.float, builtins.int, builtins.tuple, builtins.set, builtins.frozenset, builtins.list, builtins.dict } do
+		if builtins.isinstance(value, kind) then return kind end
+	end
+	if type(value) == "number" then return builtins.float end
+	return typeClass(typeof(value))
+end
+
+function B.nameOf(value)
+	if classes[value] then return classes[value].name end
+	if type(value) == "function" then return builtins.__typenames[value] or debug.info(value, "n") end
+	return value.__name__
+end
+
+function B.issubclass(class, target)
+	if type(target) == "table" and py.isTuple(target) then
+		for _, option in target do
+			if B.issubclass(class, option) then return true end
+		end
+		return false
+	end
+	if class == target then return true end
+	while classes[class] do
+		class = classes[class].base
+		if class == target then return true end
+	end
+	return false
+end
+
+local identities, lastIdentity = setmetatable({}, { __mode = "k" }), 0
+function B.id(value)
+	if value == nil then return 0 end
+	if not identities[value] then
+		lastIdentity += 1
+		identities[value] = lastIdentity
+	end
+	return identities[value]
+end
+
+function B.hash(value)
+	if value == nil then return 0 end
+	if type(value) == "boolean" then return if value then 1 else 0 end
+	if Numbers.isNumeric(value) then
+		local x = Numbers.toNumber(value)
+		if x % 1 == 0 then return x end
+	end
+	if type(value) == "string" or Numbers.isNumeric(value) then
+		local h = 5381
+		for _, byte in { string.byte(string.sub(tostring(value), 1, 4000), 1, -1) } do h = (h * 33 + byte) % 4294967296 end
+		return h
+	end
+	if py.isTuple(value) then
+		local h = 1000003
+		for _, item in ipairs(value) do h = (h * 1009 + B.hash(py.load(item)) % 4294967296) % 4294967296 end
+		return h
+	end
+	local meta = type(value) == "table" and getmetatable(value)
+	if type(value) == "table" and not (meta and meta.__pyclass) and not classes[value] then fail("TypeError: unhashable type") end
+	return B.id(value)
+end
+
+local Slice = B.newClass("slice")
+Slice.__init__ = function(self, a, b, c)
+	if b == nil and c == nil then a, b = nil, a end
+	self.start, self.stop, self.step = a, b, c
+end
+B.slice = Slice
+function B.isSlice(value)
+	local meta = type(value) == "table" and getmetatable(value)
+	return meta ~= nil and meta ~= false and meta.__pyclass == Slice
+end
+
+------------------------------------------------------------ exceptions
+local BaseException = B.newClass("BaseException")
+BaseException.__init__ = function(self, ...)
+	self.args = py.newTuple(table.pack(...))
+end
+BaseException.__str__ = function(self)
+	local args = self.args
+	if #args == 0 then return "" end
+	if #args == 1 then return builtins.str(py.load(args[1])) end
+	return builtins.str(args)
+end
+BaseException.__repr__ = function(self)
+	local parts = {}
+	for i, value in ipairs(self.args) do parts[i] = B.repr(py.load(value)) end
+	return B.nameOf(self.__class__) .. "(" .. table.concat(parts, ", ") .. ")"
+end
+local exceptions = { BaseException = BaseException }
+for _, pair in {
+	{ "Exception", "BaseException" }, { "KeyboardInterrupt", "BaseException" }, { "SystemExit", "BaseException" },
+	{ "ArithmeticError", "Exception" }, { "ZeroDivisionError", "ArithmeticError" }, { "OverflowError", "ArithmeticError" },
+	{ "AssertionError", "Exception" }, { "AttributeError", "Exception" }, { "EOFError", "Exception" },
+	{ "LookupError", "Exception" }, { "IndexError", "LookupError" }, { "KeyError", "LookupError" },
+	{ "NameError", "Exception" }, { "OSError", "Exception" }, { "FileNotFoundError", "OSError" }, { "FileExistsError", "OSError" },
+	{ "RuntimeError", "Exception" }, { "NotImplementedError", "RuntimeError" }, { "RecursionError", "RuntimeError" },
+	{ "StopIteration", "Exception" }, { "TypeError", "Exception" }, { "ValueError", "Exception" }, { "SyntaxError", "Exception" },
+} do
+	exceptions[pair[1]] = B.newClass(pair[1], exceptions[pair[2]])
+end
+for name, class in exceptions do B[name] = class end
+
+local function isException(value)
+	local meta = type(value) == "table" and getmetatable(value)
+	return meta ~= nil and meta ~= false and meta.__pyclass ~= nil and B.issubclass(meta.__pyclass, BaseException)
+end
+
+-- What an except block receives: errors from the runtime are "Name: text" strings.
+function B.caught(problem)
+	if isException(problem) then return problem end
+	local message = string.gsub(tostring(problem), "^[^\n]-:%d+: ", "")
+	local name, rest = string.match(message, "^(%a+): (.*)$")
+	if name and exceptions[name] then return exceptions[name](rest) end
+	if exceptions[message] then return exceptions[message]() end
+	return exceptions.RuntimeError(message)
+end
+
+function B.matches(exception, spec)
+	return builtins.isinstance(exception, spec)
+end
+
+-- The value to hand to error() for `raise x from cause`.
+function B.raise(value, cause)
+	if classes[value] then value = value() end
+	if not isException(value) then fail("TypeError: exceptions must derive from BaseException") end
+	if cause ~= nil then value.__cause__ = cause end
+	return value
+end
+
+------------------------------------------------------------ with and open()
+function B.enter(manager)
+	local enter, leave = manager.__enter__, manager.__exit__
+	if not enter or not leave then fail("TypeError: object does not support the context manager protocol") end
+	return enter(), leave
+end
+
+-- Files live in memory for as long as the game runs: Roblox scripts have no file system.
+local disk = {}
+local File = B.newClass("File")
+local function check(self, needed)
+	if self.closed then fail("ValueError: I/O operation on closed file") end
+	if needed and not self[needed] then fail("OSError: file is not open for " .. (if needed == "readable" then "reading" else "writing")) end
+end
+File.read = function(self)
+	check(self, "readable")
+	local text = string.sub(disk[self.name], self.position + 1)
+	self.position = #disk[self.name]
+	return text
+end
+File.readline = function(self)
+	check(self, "readable")
+	local text = disk[self.name]
+	local stop = string.find(text, "\n", self.position + 1, true) or #text
+	local line = string.sub(text, self.position + 1, stop)
+	self.position = stop
+	return line
+end
+File.readlines = function(self)
+	local lines = {}
+	while true do
+		local line = self.readline()
+		if line == "" then return py.newList(lines) end
+		table.insert(lines, line)
+	end
+end
+File.write = function(self, text)
+	check(self, "writable")
+	if type(text) ~= "string" then fail("TypeError: write() argument must be str") end
+	disk[self.name] ..= text
+	return utf8.len(text) or #text
+end
+File.close = function(self) self.closed = true end
+File.__enter__ = function(self) check(self) return self end
+File.__exit__ = function(self) self.closed = true return false end
+
+function B.open(name, mode)
+	mode = mode or "r"
+	local kind = string.match(mode, "^([rwax])t?%+?$")
+	if not kind then fail("ValueError: invalid mode: '" .. mode .. "'") end
+	if kind == "r" and disk[name] == nil then fail("FileNotFoundError: No such file or directory: '" .. name .. "'") end
+	if kind == "x" and disk[name] ~= nil then fail("FileExistsError: " .. name) end
+	if kind == "w" or disk[name] == nil then disk[name] = "" end
+	local file = File()
+	local plus = string.find(mode, "+", 1, true) ~= nil
+	file.name, file.position, file.closed = name, 0, false
+	file.readable, file.writable = kind == "r" or plus, kind ~= "r" or plus
+	return file
+end
+
+------------------------------------------------------------ eval, exec, compile
+-- These run through the Interpreter, so no loadstring is needed.
+local Code = B.newClass("code")
+
+function B.compile(source, filename, mode)
+	local code = Code()
+	code.source, code.mode = source, mode
+	return code
+end
+
+local function interpret(source, variables)
+	local Interpreter = require(TranslationModule.Interpreter)
+	local done, ok, problem, scope = false, false, nil, nil
+	Interpreter.start(source, {
+		variables = variables,
+		onScope = function(vars) scope = vars end,
+		output = print,
+		onDone = function(success, message) done, ok, problem = true, success, message end,
+	})
+	while not done do task.wait() end
+	if not ok then
+		error((string.gsub(string.gsub(problem, "^Line %d+, column %d+: ", ""), "^(%a+) %(line %d+, column %d+%)", "%1")), 0)
+	end
+	return scope
+end
+
+local function sourceOf(source)
+	local meta = type(source) == "table" and getmetatable(source)
+	return if meta and meta.__pyclass == Code then source.source else source
+end
+
+function B.eval(source, variables)
+	local scope = interpret("eval_result = (" .. sourceOf(source) .. ")", variables)
+	return py.load(scope.eval_result)
+end
+
+function B.exec(source, variables)
+	local scope = interpret(sourceOf(source), variables)
+	local result = {}
+	for name, value in scope do result[name] = py.load(value) end
+	return result
+end
+
+return table.freeze(B)
