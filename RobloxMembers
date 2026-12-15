@@ -1,7 +1,15 @@
 -- Works out which Roblox object is in front of a dot and lists what it has.
--- Members come from ReflectionService, so there are no lists to keep up to date.
+-- Members come from RobloxApi, a saved copy of what ReflectionService knows, because
+-- ReflectionService only works inside Studio and a live game has no access to it.
+-- Rebuild RobloxApi with ServerStorage.PyRunnerArchive.GenerateRobloxApi.
 
-local ReflectionService = game:GetService("ReflectionService")
+local Api = require(script.Parent:WaitForChild("RobloxApi"))
+
+-- Only used for a class that RobloxApi does not have, and only possible in Studio.
+local ReflectionOk, ReflectionService = pcall(game.GetService, game, "ReflectionService")
+if not ReflectionOk then
+	ReflectionService = nil
+end
 
 local RobloxMembers = {}
 
@@ -15,7 +23,8 @@ end
 
 local Classes = {}
 
-local function classInfo(Class)
+-- Reads a class straight from ReflectionService (Studio only).
+local function liveInfo(Class)
 	if Classes[Class] == nil then
 		local Ok, Info = pcall(function()
 			local Result = { members = {}, groups = {} }
@@ -66,6 +75,72 @@ local function classInfo(Class)
 		Classes[Class] = (Ok and Info) or false
 	end
 	return Classes[Class] or nil
+end
+
+----------------------------------------------------------------
+-- The saved copy of the API
+----------------------------------------------------------------
+
+local KINDS = { p = "property", m = "method", e = "event" }
+local Owners = {} -- class -> { names = list, info = name -> member } or false
+local Saved = {} -- class -> the same shape liveInfo gives
+
+-- "pLocalPlayer>Player" is a property giving a Player, "mGetPlayers>Player*" a method
+-- giving a list of them, "eTouched" an event.
+local function ownerEntries(Owner)
+	local Cached = Owners[Owner]
+	if Cached == nil then
+		Cached = false
+		local Text = Api.Members[Owner]
+		if Text then
+			Cached = { names = {}, info = {} }
+			for Entry in string.gmatch(Text, "[^;]+") do
+				local Name, Class, Many = string.match(Entry, "^.([%w_]+)>?([%w_]*)(%*?)$")
+				if Name then
+					table.insert(Cached.names, Name)
+					Cached.info[Name] = {
+						kind = KINDS[string.sub(Entry, 1, 1)],
+						type = if Class ~= "" then { InstanceType = Class, ScriptType = if Many == "*" then "Instances" else nil } else nil,
+					}
+				end
+			end
+		end
+		Owners[Owner] = Cached
+	end
+	return Cached or nil
+end
+
+local function savedInfo(Class)
+	if Saved[Class] == nil then
+		local Chain = Api.Chains[Class]
+		if Chain then
+			local Result = { members = {}, groups = {} }
+			-- The class's own members first, then each parent class's.
+			for Owner in string.gmatch(Chain, "[^,]+") do
+				local Entries = ownerEntries(Owner)
+				if Entries then
+					table.insert(Result.groups, Entries.names)
+					for Name, Member in Entries.info do
+						if Result.members[Name] == nil then
+							Result.members[Name] = Member
+						end
+					end
+				end
+			end
+			Saved[Class] = if next(Result.members) then Result else false
+		else
+			Saved[Class] = false
+		end
+	end
+	return Saved[Class] or nil
+end
+
+local function classInfo(Class)
+	local Info = savedInfo(Class)
+	if Info then
+		return Info
+	end
+	return if ReflectionService then liveInfo(Class) else nil
 end
 
 local function child(Object, Name)
@@ -268,6 +343,84 @@ function RobloxMembers.lists(Head, Above)
 	end
 
 	return if #Lists > 0 then Lists else nil
+end
+
+----------------------------------------------------------------
+-- Text inside quotes: GetService("..."), Instance.new("..."), FindFirstChild("...")
+----------------------------------------------------------------
+
+local CLASS_ARGUMENT = {
+	IsA = true,
+	FindFirstChildOfClass = true,
+	FindFirstChildWhichIsA = true,
+	FindFirstAncestorOfClass = true,
+	FindFirstAncestorWhichIsA = true,
+}
+
+local NAME_ARGUMENT = {
+	FindFirstChild = false,
+	WaitForChild = false,
+	FindFirstAncestor = false,
+	FindFirstDescendant = true, -- true: look through every descendant
+}
+
+local Split = {}
+
+local function split(Text)
+	if not Split[Text] then
+		local List = {}
+		for Name in string.gmatch(Text, "[^,]+") do
+			table.insert(List, Name)
+		end
+		Split[Text] = List
+	end
+	return Split[Text]
+end
+
+-- Method is the call the quote is in ("GetService"), Receiver the text before its dot
+-- ("game"), Above the code before the current line. Returns lists of names or nil.
+function RobloxMembers.argument(Method, Receiver, Above)
+	if Method == "GetService" or Method == "FindService" then
+		return { split(Api.Services) }
+	end
+
+	if Method == "new" then
+		local Steps = parse(Receiver)
+		if Steps and Steps[#Steps].name == "Instance" then
+			return { split(Api.Creatable) }
+		end
+		return nil
+	end
+
+	if CLASS_ARGUMENT[Method] then
+		return { split(Api.Classes) }
+	end
+
+	local Deep = NAME_ARGUMENT[Method]
+	if Deep ~= nil then
+		local Value = resolve(parse(Receiver), string.split(Above, "\n"), 0)
+		if not Value or not Value.inst then
+			return nil
+		end
+
+		local Names = {}
+		local Ok, List = pcall(function()
+			return if Deep then Value.inst:GetDescendants() else Value.inst:GetChildren()
+		end)
+		if Ok then
+			for Index, Object in List do
+				if Index > 3000 then
+					break
+				end
+				pcall(function()
+					table.insert(Names, Object.Name)
+				end)
+			end
+		end
+		return { Names }
+	end
+
+	return nil
 end
 
 return RobloxMembers
