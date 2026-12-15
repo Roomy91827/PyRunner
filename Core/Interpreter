@@ -3851,13 +3851,13 @@ def as_completed(aws, *, timeout=None):
 				if index > #node.items then return execBlock(node.body, scope) end
 				local item = node.items[index]
 				local manager = evaluate(item.context, scope)
+				S.node = node -- evaluate moved S.node, so re-point it at the `with` before contextMethod can raise
 				local prefix = if node.isAsync then "__a" else "__"
 				local enter, leave = contextMethod(manager, prefix .. "enter__"), contextMethod(manager, prefix .. "exit__")
 				local function finish(result)
 					if node.isAsync then return model.await(result, scope, node) end
 					return result
 				end
-				S.node = node
 				local entered = finish(call(enter, { n = 0 }, {}))
 				if item.target then assign(item.target, entered, scope) end
 				local depth, noYield, handling = S.depth, S.noYield, #S.handling
