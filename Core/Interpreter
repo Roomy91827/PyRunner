@@ -2997,7 +2997,35 @@ local function newState(options)
 		end
 		if not isList(object) then fail("TypeError: object does not support slice assignment") end
 		local start, stop, stepBy = model.indices(a, b, c, #object)
-		if stepBy ~= 1 then fail("UnsupportedError: assigning or deleting a slice with a step is not supported") end
+		if stepBy ~= 1 then
+			-- Extended slice: the 0-based positions it picks, in slice order (descending for a negative step).
+			local positions = {}
+			for i = start, stop + (if stepBy > 0 then -1 else 1), stepBy do
+				table.insert(positions, i)
+			end
+			if deleting then
+				local drop = {}
+				for _, i in positions do drop[i + 1] = true end
+				local kept, count = {}, 0
+				for i = 1, #object do
+					if not drop[i] then
+						count += 1
+						kept[count] = object[i]
+					end
+				end
+				for i = #object, 1, -1 do object[i] = nil end
+				table.move(kept, 1, count, 1, object)
+				return
+			end
+			-- Copied first, so a[::2] = a reads the old values.
+			local source = items(value)
+			local replacement = table.move(source, 1, #source, 1, {})
+			if #replacement ~= #positions then
+				fail("ValueError: attempt to assign sequence of size " .. #replacement .. " to extended slice of size " .. #positions)
+			end
+			for k, i in positions do object[i + 1] = replacement[k] end
+			return
+		end
 		stop = math.max(start, stop)
 		local replacement = if deleting then {} else items(value)
 		sized(#object - (stop - start) + #replacement, MAX_ITEMS)
