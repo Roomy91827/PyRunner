@@ -758,7 +758,7 @@ local function newState(options)
 				-- valid properties whose value is nil (e.g. Player.Team with no team assigned).
 				-- Treat nil as Python's None so valid-but-nil properties resolve to None
 				-- instead of raising AttributeError.
-				return NONE
+				value = NONE
 			else
 				value = raw
 			end
@@ -2518,6 +2518,16 @@ local function newState(options)
 			local hook = object.attrs.__class_getitem__
 			if hook then return (call(hook, { n = 2, object, key }, {})) end
 		end
+		if typeof(object) == "Instance" then
+			-- Instances work like mappings of member names: game["Players"], workspace["My Part"].
+			if type(key) ~= "string" then fail("TypeError: Instance indices must be strings") end
+			local ok, result = pcall(attribute, object, key)
+			if ok then return result end
+			if type(result) == "table" and result.fatal then error(result, 0) end
+			local child = object:FindFirstChild(key)
+			if child then return child end
+			failWith("KeyError", key)
+		end
 		if type(object) == "string" or isList(object) or isTuple(object) then
 			if classOf(key) == model.sliceClass then
 				local a, b, c = model.sliceParts(key)
@@ -3024,6 +3034,11 @@ local function newState(options)
 				local key = evaluate(target.index, scope)
 				if special(object, "__setitem__") ~= nil then
 					invokeSpecial(object, "__setitem__", key, value)
+					return
+				end
+				if typeof(object) == "Instance" then
+					if type(key) ~= "string" then fail("TypeError: Instance indices must be strings") end
+					model.setAttribute(object, key, value)
 					return
 				end
 				if type(object) ~= "table" then fail("TypeError: object does not support item assignment") end
@@ -3646,7 +3661,8 @@ def as_completed(aws, *, timeout=None):
 				local a = if t.kind == "Index" then getItem(object, key) else attribute(object, key)
 				local v = binary(node.op, a, evaluate(node.value, scope), true)
 				if t.kind == "Index" then
-					if special(object, "__setitem__") ~= nil then invokeSpecial(object, "__setitem__", key, v)
+					if typeof(object) == "Instance" then model.setAttribute(object, key, v)
+					elseif special(object, "__setitem__") ~= nil then invokeSpecial(object, "__setitem__", key, v)
 					elseif classOf(key) then py.dictSet(object, model.dictKey(object, key), v)
 					else py.set(object, model.index(key), v) end
 				else model.setAttribute(object, key, v) end
