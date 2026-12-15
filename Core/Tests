@@ -134,6 +134,15 @@ local CASES = {
 	{ '# comment\nprint("hi")  # trailing', "hi" },
 	{ 'p = game.GetService("Players")\nprint(p.Name, len(p.GetPlayers()) >= 0)', "Players True" },
 
+	-- instances accept string subscripts like Python mappings
+	{ 'print(game["Players"].Name, game["Players"]["Name"], workspace["Terrain"].ClassName)', "Players Players Terrain" },
+	{ 'print(game["Parent"] is None, game.Parent is None)', "True True" },
+	{ 'print(game["GetService"]("Players").Name)', "Players" },
+	{ 'p = Instance.new("Part")\np["Anchored"] = True\np["Name"] = "A"\np["Name"] += "B"\nprint(p["Anchored"], p["Name"])', "True AB" },
+	{ 'game["NoSuchThing"]', error = "KeyError" },
+	{ 'game[1]', error = "TypeError: Instance indices must be strings" },
+	{ 'try:\n    game["NoSuchThing"]\nexcept KeyError:\n    print("missing")', "missing" },
+
 	-- sorting follows Python semantics
 	{ "v = [10, 20, None, 40, None, 60, 70]\nprint(v)\nv.remove(None)\nprint(v)\nv.remove(None)\nprint(v)\nv.sort()\nprint(v)", "[10, 20, None, 40, None, 60, 70]|[10, 20, 40, None, 60, 70]|[10, 20, 40, 60, 70]|[10, 20, 40, 60, 70]" },
 	{ "v = [5, 2, 9, 1, 3]\nv.sort()\nprint(v)", "[1, 2, 3, 5, 9]" },
