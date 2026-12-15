@@ -64,6 +64,7 @@ local COLORS = {
 	status = Color3.fromRGB(150, 150, 170),
 	success = Color3.fromRGB(120, 230, 130),
 	prompt = Color3.fromRGB(255, 235, 110),
+	notice = Color3.fromRGB(255, 190, 90),
 }
 
 ----------------------------------------------------------------
@@ -103,6 +104,11 @@ local function newSession(Code, ExistingOutput)
 
 	Template.Visible = false
 
+	-- Long lines wrap inside the output box instead of running past its edge, and
+	-- read from the left like a terminal. Every line is a clone of this template.
+	Template.TextWrapped = true
+	Template.TextXAlignment = Enum.TextXAlignment.Left
+
 	-- Lowest tab number that is free, so titles stay short and tidy.
 	local Used = {}
 
@@ -136,6 +142,7 @@ local function newSession(Code, ExistingOutput)
 		OutputLayout = Layout,
 		Template = Template,
 		Lines = {},
+		Inputs = {}, -- input() lines still waiting for Enter -> their close function
 		Order = 0,
 		ScrollQueued = false,
 		Dirty = false, -- output arrived while the tab was in the background
@@ -221,12 +228,19 @@ local function ClearOutputLines(Session)
 		return
 	end
 
-	for _, Label in Session.Lines do
-		Label:Destroy()
+	-- A line that input() is still waiting on has to stay.
+	for Index = #Session.Lines, 1, -1 do
+		local Label = Session.Lines[Index]
+
+		if not Session.Inputs[Label] then
+			Label:Destroy()
+			table.remove(Session.Lines, Index)
+		end
 	end
 
-	table.clear(Session.Lines)
-	Session.Order = 0
+	if #Session.Lines == 0 then
+		Session.Order = 0
+	end
 	Session.Output.CanvasPosition = Vector2.zero
 end
 
@@ -251,6 +265,67 @@ Panes[1] = Active
 -- to remember its own handle, so tabs can never share variables and one tab
 -- can keep running while another is in front.
 
+local function CancelInputs(Session)
+	for _, Close in table.clone(Session.Inputs) do
+		Close()
+	end
+end
+
+-- Shows the prompt, then adds an empty line under it for input() to read from.
+local function AskInput(Session, Prompt, Submit)
+	if Prompt ~= "" then
+		Write(Prompt, "output", Session)
+	end
+
+	Write("", "output", Session)
+
+	local Label = Session.Lines[#Session.Lines]
+	Label.Name = "InputLine"
+	Label.ClearTextOnFocus = false
+	Label.TextEditable = true
+	Label.Active = true
+	Label.PlaceholderText = "type here, then press Enter"
+	Label.Text = ""
+
+	local Connections = {}
+
+	local function Close()
+		Session.Inputs[Label] = nil
+
+		for _, Connection in Connections do
+			Connection:Disconnect()
+		end
+
+		Label.TextEditable = false
+		Label:ReleaseFocus()
+
+		-- An empty answer leaves a blank line, not the hint.
+		Label.PlaceholderText = " "
+	end
+
+	Session.Inputs[Label] = Close
+
+	table.insert(Connections, Label.FocusLost:Connect(function(EnterPressed)
+		if not EnterPressed then
+			return
+		end
+
+		local Answer = Label.Text
+		Close()
+		setStatus(Session, "Running...")
+		Submit(Answer)
+	end))
+
+	setStatus(Session, "Waiting for input...")
+
+	task.defer(function()
+		if Session.Inputs[Label] and Session == Active then
+			Label:CaptureFocus()
+			Label.CursorPosition = #Label.Text + 1
+		end
+	end)
+end
+
 local function StopProgram(Session)
 	Session = Session or Active
 
@@ -260,6 +335,7 @@ local function StopProgram(Session)
 
 	local Token = Session.Current
 	Session.Current = nil
+	CancelInputs(Session)
 
 	if Token.Handle then
 		Token.Handle:Stop()
@@ -273,6 +349,7 @@ end
 -- Ends everything every run of a tab ever started.
 local function KillProgram(Session)
 	StopProgram(Session)
+	CancelInputs(Session)
 
 	for _, Handle in Session.Handles do
 		Handle:Kill()
@@ -307,12 +384,22 @@ local function RunProgram(Session)
 			end
 		end,
 
+		input = function(Prompt, Submit)
+			if Session.Current ~= Token then
+				return false
+			end
+
+			AskInput(Session, Prompt, Submit)
+			return true
+		end,
+
 		onDone = function(Success, Message)
 			if Session.Current ~= Token then
 				return
 			end
 
 			Session.Current = nil
+			CancelInputs(Session)
 
 			if Success then
 				Write(
@@ -344,6 +431,31 @@ end
 -- BUTTONS
 ----------------------------------------------------------------
 
+-- "View Luau" sits after Split; the status label gives up the room for it.
+local LuauPreview = require(script.Parent:WaitForChild("LuauPreview"))
+local View = Split:Clone()
+View.Name = "ViewLuau"
+View.Text = "View Luau"
+View.Size = UDim2.fromScale(0.13, 1)
+StatusLabel.LayoutOrder = Split.LayoutOrder + 2
+StatusLabel.Size = UDim2.fromScale(0.16, 1)
+View.LayoutOrder = Split.LayoutOrder + 1
+View.Parent = OptionsFrame
+
+View.Activated:Connect(function()
+	if not Active then
+		return
+	end
+	-- The preview follows edits and tab switches, so it always shows the tab in front.
+	LuauPreview.open(ConsoleFrame, function()
+		return Active and Folding.expand(Active.Editor:GetText())
+	end, function()
+		if Active then
+			RunProgram(Active)
+		end
+	end)
+end)
+
 Run.Activated:Connect(function()
 	RunProgram()
 end)
@@ -368,7 +480,7 @@ table.insert(ServiceConnections, UserInputService.InputBegan:Connect(function(Ke
 		return
 	end
 
-	if not MainFrame.Visible then
+	if not MainFrame.Visible or Minimized then
 		return
 	end
 
@@ -527,11 +639,30 @@ local function applyReopenLayout()
 	)
 end
 
+-- How much of the window's height is actually on show. Minimized, only the
+-- title bar and tab strip are, so only they have to stay on screen.
+local function visibleHeight(HeightScale)
+	if Minimized then
+		return HeightScale * (TabBar.Position.Y.Scale + TabBar.Size.Y.Scale)
+	end
+
+	return HeightScale
+end
+
+-- A minimized window has no console and cannot be resized.
+local function applyMinimizedState()
+	ConsoleFrame.Visible = not Minimized
+
+	for _, Name in { "ResizeRight", "ResizeLeft", "ResizeBottom", "ResizeCorner", "ResizeCornerLeft" } do
+		MainFrame:WaitForChild(Name).Visible = not Minimized
+	end
+end
+
 -- Size and position of the window, as percentages of the screen. Small or
 -- portrait screens get a proportionally larger window. This is the one place
 -- that decides where the window may be: whatever asked for a size or a
 -- position (dragging, resizing, a screen change), the result is clamped here so
--- the whole window always stays on screen.
+-- everything on show always stays on screen.
 local function applyWindowLayout()
 	local Screen = PythonTerminal.AbsoluteSize
 
@@ -583,7 +714,7 @@ local function applyWindowLayout()
 
 	-- The window's far edge may not pass the screen's far edge.
 	Left = math.clamp(Left, 0, math.max(1 - WidthScale, 0))
-	Top = math.clamp(Top, 0, math.max(1 - HeightScale, 0))
+	Top = math.clamp(Top, 0, math.max(1 - visibleHeight(HeightScale), 0))
 
 	-- Remember the corrected spot, so a screen that shrinks and grows again
 	-- does not leave a stale position behind.
@@ -671,7 +802,9 @@ local function applyTextScale()
 		Session.Template.TextSize = BodySize
 
 		for _, Child in Session.Output:GetChildren() do
-			if Child:IsA("TextLabel") and Child.Name == "OutputLine" then
+			-- The lines are TextBoxes (an input() line has to be typed into), named
+			-- OutputLine, or InputLine once input() has claimed one.
+			if Child:IsA("TextBox") and (Child.Name == "OutputLine" or Child.Name == "InputLine") then
 				Child.TextSize = BodySize
 				Child.TextTransparency = 1 - OutputAlpha
 			end
@@ -709,7 +842,7 @@ local function applyOutputLayout()
 		Session.Template.TextTransparency = TextAlpha
 
 		for _, Child in Session.Output:GetChildren() do
-			if Child:IsA("TextLabel") and Child.Name == "OutputLine" then
+			if Child:IsA("TextBox") and (Child.Name == "OutputLine" or Child.Name == "InputLine") then
 				Child.TextTransparency = TextAlpha
 			end
 		end
@@ -724,6 +857,8 @@ local function applyOutputLayout()
 	)
 	local Strip = if ConsoleSize.Y > 0 then StripPixels / ConsoleSize.Y else 0
 
+	local Side = 0
+
 	for _, Session in Sessions do
 		local Slot = table.find(Panes, Session)
 
@@ -734,9 +869,9 @@ local function applyOutputLayout()
 		end
 
 		if Slot then
-			local Left = (Slot - 1) / Count
+			local Left = Side + (Slot - 1) / Count * (1 - Side)
 			local Gap = if Slot > 1 then PANE_GAP else 0
-			local Width = 1 / Count - Gap
+			local Width = (1 - Side) / Count - Gap
 
 			Session.Editor.Frame.Position = UDim2.fromScale(Left + Gap, Strip)
 			Session.Editor.Frame.Size = UDim2.fromScale(Width, EditorHeight - Strip)
@@ -937,6 +1072,7 @@ local function beginRenameTab(Session, TitleButton)
 		if Save then
 			local NewTitle = string.match(RenameBox.Text, "^%s*(.-)%s*$")
 			if NewTitle and NewTitle ~= "" then
+
 				Session.Title = NewTitle
 				TitleButton.Text = NewTitle
 				applyOutputLayout()
@@ -1139,6 +1275,7 @@ closeSession = function(Session)
 	local WasActive = Session == Active
 	local WasLast = #Sessions == 1
 
+
 	-- Stop this tab's program, and only this tab's.
 	local Token = Session.Current
 	Session.Current = nil
@@ -1187,6 +1324,7 @@ closeSession = function(Session)
 	end
 
 	refreshLayout()
+
 end
 
 local function openTab()
@@ -1268,7 +1406,14 @@ PythonTerminal.IgnoreGuiInset = true
 
 Minimize.Activated:Connect(function()
 	Minimized = not Minimized
-	ConsoleFrame.Visible = not Minimized
+
+	if Minimized and Active then
+		Active.Editor.Input:ReleaseFocus() -- no typing into a hidden editor
+	end
+
+	applyMinimizedState()
+	hideEdgeStrips()
+	refreshLayout() -- restoring pulls the whole window back on screen
 end)
 
 ----------------------------------------------------------------
@@ -1279,7 +1424,7 @@ Maximize.Activated:Connect(function()
 	Maximized = not Maximized
 	Minimized = false
 
-	ConsoleFrame.Visible = true
+	applyMinimizedState()
 	hideEdgeStrips()
 
 	refreshLayout()
@@ -1656,7 +1801,7 @@ table.insert(ServiceConnections, UserInputService.InputChanged:Connect(function(
 
 	-- Largest position that still keeps the window's far edges on screen.
 	Left = math.clamp(Left, 0, math.max(1 - Size.X.Scale, 0))
-	Top = math.clamp(Top, 0, math.max(1 - Size.Y.Scale, 0))
+	Top = math.clamp(Top, 0, math.max(1 - visibleHeight(Size.Y.Scale), 0))
 
 	WindowPosition = UDim2.fromScale(Left, Top)
 	MainFrame.Position = WindowPosition
