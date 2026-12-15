@@ -70,6 +70,31 @@ local function inStringOrComment(Line)
 	return Quote ~= nil
 end
 
+-- When the end of this line is inside a string, returns its quote character and where
+-- it starts. Comments do not count.
+local function openString(Line)
+	local Quote, Start = nil, nil
+	local Index = 1
+
+	while Index <= #Line do
+		local Char = string.sub(Line, Index, Index)
+		if Quote then
+			if Char == "\\" then
+				Index += 1
+			elseif Char == Quote then
+				Quote = nil
+			end
+		elseif Char == "#" then
+			return nil
+		elseif Char == '"' or Char == "'" then
+			Quote, Start = Char, Index
+		end
+		Index += 1
+	end
+
+	return Quote, Start
+end
+
 local function withoutText(Source)
 	Source = string.gsub(Source, '""".-"""', " ")
 	Source = string.gsub(Source, "'''.-'''", " ")
@@ -78,7 +103,8 @@ local function withoutText(Source)
 	return (string.gsub(Source, "#[^\n]*", ""))
 end
 
--- Returns the word being typed and the matching suggestions.
+-- Returns the word being typed, the matching suggestions and, inside quotes, the closing
+-- quote that accepting a suggestion should add.
 function Autocomplete.suggest(Text, Cursor)
 	load()
 
@@ -87,8 +113,33 @@ function Autocomplete.suggest(Text, Cursor)
 	local Prefix = string.match(Line, "[%a_][%w_]*$") or ""
 	local Head = string.sub(Line, 1, #Line - #Prefix)
 
-	if inStringOrComment(Line) or string.match(Head, "%d$") or string.match(Head, "%f[%w_]%d+%.$") then
-		return Prefix, {}
+	-- Inside quotes: GetService(""), Instance.new(""), FindFirstChild(""), IsA("")
+	local Suffix = ""
+	local Strings = nil
+	local Quote, QuoteAt = openString(Line)
+
+	if Quote then
+		Prefix = string.sub(Line, QuoteAt + 1)
+		local Call = string.sub(Line, 1, QuoteAt - 1)
+		local Receiver, Method = string.match(Call, "^(.-)[%.:]([%a_][%w_]*)%s*%(%s*$")
+		if not Method then
+			Receiver, Method = "", string.match(Call, "([%a_][%w_]*)%s*%(%s*$")
+		end
+
+		if Method then
+			local Above = Folding.expand(string.sub(Before, 1, #Before - #Line))
+			Above = string.gsub(Above, "[ \t]+#[^\n\"']*", "")
+			Strings = RobloxMembers.argument(Method, Receiver, Above)
+		end
+
+		if not Strings then
+			return Prefix, {}, ""
+		end
+		Suffix = Quote
+	end
+
+	if not Strings and (inStringOrComment(Line) or string.match(Head, "%d$") or string.match(Head, "%f[%w_]%d+%.$")) then
+		return Prefix, {}, ""
 	end
 
 	-- The script without the word being typed, so it does not suggest itself.
@@ -109,7 +160,9 @@ function Autocomplete.suggest(Text, Cursor)
 	local NeedsPrefix = false
 	local From = string.match(Head, "^%s*from%s+([%a_][%w_]*)%s+import%s+[%w_, %(]*$")
 
-	if From then
+	if Strings then
+		Sources = Strings
+	elseif From then
 		Sources = { membersOf(From) }
 	elseif string.match(Head, "^%s*from%s+$") or string.match(Head, "^%s*import%s+[%w_, ]*$") then
 		Sources = { Libraries }
@@ -173,7 +226,7 @@ function Autocomplete.suggest(Text, Cursor)
 		table.move(Matches, 1, #Matches, #Found + 1, Found)
 	end
 
-	return Prefix, Found
+	return Prefix, Found, Suffix
 end
 
 ----------------------------------------------------------------
@@ -196,6 +249,7 @@ function Autocomplete.attach(Frame, Input, Caret)
 
 	local Rows = {}
 	local Items, Prefix, Index, Anchor = {}, "", 1, 0
+	local Suffix = "" -- the closing quote to add when accepting inside quotes
 	local Held = false -- the mouse or a finger is down on the list
 	local Drawing, Expected = false, 0 -- tells our own scrolling from the user's
 	local LastText = Input.Text
@@ -293,7 +347,12 @@ function Autocomplete.attach(Frame, Input, Caret)
 		end
 
 		local Start = Cursor - #Prefix
-		local Result = string.sub(Text, 1, Start - 1) .. Name .. string.sub(Text, Cursor + Extra)
+		local After = Cursor + Extra
+		-- Inside quotes: reuse a closing quote that is already there, otherwise add one.
+		if Suffix ~= "" and string.sub(Text, After, After) == Suffix then
+			After += 1
+		end
+		local Result = string.sub(Text, 1, Start - 1) .. Name .. Suffix .. string.sub(Text, After)
 
 		hide()
 		LastText = Result
@@ -301,7 +360,7 @@ function Autocomplete.attach(Frame, Input, Caret)
 
 		task.defer(function()
 			Input:CaptureFocus()
-			Input.CursorPosition = Start + #Name
+			Input.CursorPosition = Start + #Name + #Suffix
 		end)
 	end
 
@@ -330,7 +389,8 @@ function Autocomplete.attach(Frame, Input, Caret)
 			return
 		end
 
-		Prefix, Items = Autocomplete.suggest(Input.Text, Cursor)
+		Prefix, Items, Suffix = Autocomplete.suggest(Input.Text, Cursor)
+		Suffix = Suffix or ""
 		Anchor, Index = Cursor, 1
 
 		if #Items == 0 then
