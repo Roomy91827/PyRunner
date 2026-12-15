@@ -151,13 +151,24 @@ local function child(Object, Name)
 	return if Ok then Found else nil
 end
 
--- Splits the chain that ends Text, e.g. game.GetService("Players").LocalPlayer
+-- Splits the chain that ends Text, e.g. game.GetService("Players").LocalPlayer or
+-- game["Players"]["LocalPlayer"]. A subscript with a string in it is a step like a dot is.
 local function parse(Text)
 	local Steps = {}
 	local Index = #Text
 
 	while Index > 0 do
 		local Args = nil
+
+		if string.sub(Text, Index, Index) == "]" then
+			local Prefix, _, Literal = string.match(string.sub(Text, 1, Index), "^(.*)%[%s*([\"'])([^\"'\n]*)%2%s*%]$")
+			if not Prefix then
+				return nil
+			end
+			table.insert(Steps, 1, { name = Literal, subscript = true })
+			Index = #Prefix
+			continue
+		end
 
 		if string.sub(Text, Index, Index) == ")" then
 			local Depth, Close = 0, Index
@@ -421,6 +432,42 @@ function RobloxMembers.argument(Method, Receiver, Above)
 	end
 
 	return nil
+end
+
+-- Text inside a subscript: game["..."], workspace["..."]. Instances are indexed by member
+-- name, so this lists children first (services for game), then the class's own members.
+-- Receiver is the text before the bracket, Above the code before the current line.
+function RobloxMembers.subscript(Receiver, Above)
+	local Value = resolve(parse(Receiver), string.split(Above, "\n"), 0)
+	if not Value or Value.many or Value.signal then
+		return nil
+	end
+
+	local Lists = {}
+
+	if Value.inst then
+		local Children = {}
+		for _, Object in Value.inst:GetChildren() do
+			pcall(function()
+				-- Spaces are fine in a subscript; a name with a quote or backslash is not typed as is.
+				if not string.find(Object.Name, "[\"'\\\n\r]") then
+					table.insert(Children, Object.Name)
+				end
+			end)
+		end
+		-- game has dozens of internal services, so the ones scripts use come first there.
+		if Value.inst == game then
+			table.insert(Lists, split(Api.Services))
+		end
+		table.insert(Lists, Children)
+	end
+
+	local Info = classInfo(Value.class)
+	if Info then
+		table.move(Info.groups, 1, #Info.groups, #Lists + 1, Lists)
+	end
+
+	return if #Lists > 0 then Lists else nil
 end
 
 return RobloxMembers
