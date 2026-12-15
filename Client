@@ -471,6 +471,9 @@ end)
 ClearOutput.Activated:Connect(function()
 	ClearOutputLines()
 end)
+
+local Maximized = false
+local Minimized = false
 ----------------------------------------------------------------
 -- KEYBOARD SHORTCUTS
 ----------------------------------------------------------------
@@ -509,9 +512,6 @@ end))
 -- TextScaled distorts short labels like the window buttons). Toolbar and
 -- title-bar text is fitted to the box that holds it, so a label can never
 -- spill into its neighbours, whatever the screen size.
-
-local Maximized = false
-local Minimized = false
 
 -- Set once the user drags the window or its edges; until then the window is
 -- placed automatically. Both are Scale only (a percentage of the screen).
