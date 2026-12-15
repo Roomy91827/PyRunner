@@ -19,6 +19,8 @@ local OPERATORS = {
 	",", ":", ".", ";", "@", "&", "|", "^", "~",
 }
 
+Lexer.KEYWORDS = KEYWORDS -- for the editor's suggestions
+
 local OPENERS = { ["("] = ")", ["["] = "]", ["{"] = "}" }
 local CLOSERS = { [")"] = true, ["]"] = true, ["}"] = true }
 
@@ -195,15 +197,24 @@ function Lexer.tokenize(source, options)
 			if string.match(expression, "^%s*$") then
 				fail("empty expression in f-string", exprLine, exprCol)
 			end
-			if string.match(expression, "[^=!<>]=%s*$") then
-				fail("the f\"{value=}\" form is not supported", exprLine, exprCol)
+			-- f"{value=}": the text up to and including the = (spaces too) is printed as written,
+			-- then the value. Only the part before the = is the expression.
+			local debugText = nil
+			if string.match(expression, "[^=!<>]=%s*$") or string.match(expression, "^%s*=%s*$") then
+				debugText = expression
+				expression = string.gsub(expression, "=%s*$", "")
+				if string.match(expression, "^%s*$") then
+					fail("empty expression in f-string", exprLine, exprCol)
+				end
 			end
+			local converted = false
 			if peek() == "!" then
 				advance()
 				if peek() ~= "s" then
 					fail("only the !s conversion is supported in f-strings")
 				end
 				advance()
+				converted = true
 			end
 			local spec = nil
 			if peek() == ":" then
@@ -224,7 +235,15 @@ function Lexer.tokenize(source, options)
 				fail("expected '}' in f-string", exprLine, exprCol)
 			end
 			advance()
-			table.insert(parts, { kind = "expr", source = expression, line = exprLine, col = exprCol, spec = spec })
+			if debugText then
+				table.insert(parts, { kind = "text", value = debugText })
+			end
+			-- With = and no format spec or !s, the value is shown with repr(), like Python.
+			table.insert(parts, {
+				kind = "expr", source = expression, line = exprLine, col = exprCol, spec = spec,
+				extent = debugText and #debugText or nil, -- source plus the = and spaces after it (for highlighting)
+				repr = if debugText and not spec and not converted then true else nil,
+			})
 		end
 
 		while true do
