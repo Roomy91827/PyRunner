@@ -288,6 +288,23 @@ end
 -- CACHE KEY GENERATION
 ----------------------------------------------------------------
 
+-- Instances, classes and functions are keyed by identity (as hashing them does in Python), so a
+-- cached method is cached per instance: self is the first argument of every call.
+local identities = setmetatable({}, { __mode = "k" })
+local nextIdentity = 0
+
+local function identityOf(value)
+	local id = identities[value]
+
+	if not id then
+		nextIdentity += 1
+		id = nextIdentity
+		identities[value] = id
+	end
+
+	return id
+end
+
 local function cacheKeyPart(value, seen)
 	if value == NIL then
 		return "z"
@@ -365,6 +382,13 @@ local function cacheKeyPart(value, seen)
 		seen[value] = nil
 
 		return "t[" .. table.concat(parts, ",") .. "]"
+
+	elseif kind == "table" or kind == "function" or kind == "userdata" then
+		local meta = kind == "table" and getmetatable(value)
+
+		if kind ~= "table" or rawget(value, "__isclass") or (meta and meta.__pyclass) then
+			return "o:" .. identityOf(value)
+		end
 	end
 
 	return nil
@@ -452,6 +476,11 @@ local function memoize(func, maxsize)
 	end
 
 	local metadata = getMetadata(wrapper)
+
+	-- A cached method must receive self like any Python function defined in a class.
+	if Runtime.bindable then
+		Runtime.bindable[wrapper] = true
+	end
 
 	metadata.wrapped = func
 	metadata.cache = results
@@ -715,25 +744,18 @@ Functools.cached_property = function(func)
 		__cached_property = true,
 	}
 
-	function descriptor:__get__(instance, owner)
+	-- The interpreter passes the attribute name. The result is stored on the instance under that
+	-- name, so later lookups find it directly (as in Python) and it can be overwritten or deleted.
+	function descriptor:__get__(instance, owner, name)
 		if instance == nil then
 			return descriptor
 		end
 
-		local cache = instance.__dict__
-
-		if type(cache) ~= "table" then
-			cache = {}
-			instance.__dict__ = cache
-		end
-
-		if cache[descriptor] ~= nil then
-			return cache[descriptor]
-		end
-
 		local result = func(instance)
 
-		cache[descriptor] = result
+		if name ~= nil then
+			rawset(instance, name, Runtime.store(result))
+		end
 
 		return result
 	end
