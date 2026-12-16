@@ -44,7 +44,7 @@ local RawSearchBar = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs
 local G2L = {};
 
 -- StarterGui.PyRunner
-G2L["1"] = Instance.new("ScreenGui", game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui"));
+G2L["1"] = Instance.new("ScreenGui", game:WaitForChild("CoreGui"));
 G2L["1"]["DisplayOrder"] = 10;
 G2L["1"]["Name"] = [[PyRunner]];
 G2L["1"]["ResetOnSpawn"] = false;
