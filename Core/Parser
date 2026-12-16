@@ -985,6 +985,25 @@ function Parser:nextComprehension()
 	return isAsync
 end
 
+-- Every `for` clause after the first one: [x for a in A if p for b in B if q] has one more clause
+-- (b in B, with the test q). Returns nil when there are none, so a single clause keeps its old shape.
+function Parser:parseMoreClauses()
+	local more
+	while self:atComprehension() do
+		local isAsync = self:nextComprehension()
+		local targets = self:parseLoopTargets()
+		self:expect("KEYWORD", "in")
+		local iterable = self:parseOr()
+		local filters = {}
+		while self:accept("KEYWORD", "if") do
+			table.insert(filters, self:parseOr())
+		end
+		more = more or {}
+		table.insert(more, { isAsync = isAsync, targets = targets, iter = iterable, filters = filters })
+	end
+	return more
+end
+
 function Parser:parseGeneratorTail(token, element)
 	local isAsync = self:nextComprehension()
 	local targets = self:parseLoopTargets()
@@ -996,6 +1015,7 @@ function Parser:parseGeneratorTail(token, element)
 	end
 	return AST.node("GeneratorExp", token, {
 		isAsync = isAsync, element = element, targets = targets, iter = iterable, filters = filters,
+		more = self:parseMoreClauses(),
 	})
 end
 
@@ -1247,6 +1267,8 @@ function Parser:parseAtom()
 					table.insert(filters, self:parseOr())
 				end
 
+				local more = self:parseMoreClauses()
+
 				self:expect("OP", ")")
 
 				return AST.node("GeneratorExp", token, { isAsync = isAsync,
@@ -1254,6 +1276,7 @@ function Parser:parseAtom()
 					targets = targets,
 					iter = iterable,
 					filters = filters,
+					more = more,
 				})
 			end
 
@@ -1281,6 +1304,8 @@ function Parser:parseAtom()
 					table.insert(filters, self:parseOr())
 				end
 
+				local more = self:parseMoreClauses()
+
 				self:expect("OP", "]")
 
 				return AST.node("ListComp", token, { isAsync = isAsync,
@@ -1288,6 +1313,7 @@ function Parser:parseAtom()
 					targets = targets,
 					iter = iterable,
 					filters = filters,
+					more = more,
 				})
 			end
 
@@ -1334,6 +1360,8 @@ function Parser:parseAtom()
 							table.insert(filters, self:parseOr())
 						end
 
+						local more = self:parseMoreClauses()
+
 						self:expect("OP", "}")
 
 						return AST.node("DictComp", token, { isAsync = isAsync,
@@ -1342,6 +1370,7 @@ function Parser:parseAtom()
 							targets = targets,
 							iter = iterable,
 							filters = filters,
+							more = more,
 						})
 					end
 
@@ -1360,6 +1389,8 @@ function Parser:parseAtom()
 							table.insert(filters, self:parseOr())
 						end
 
+						local more = self:parseMoreClauses()
+
 						self:expect("OP", "}")
 
 						return AST.node("SetComp", token, { isAsync = isAsync,
@@ -1367,6 +1398,7 @@ function Parser:parseAtom()
 							targets = targets,
 							iter = iterable,
 							filters = filters,
+							more = more,
 						})
 					end
 
@@ -1443,6 +1475,12 @@ local function checkNamed(node, inClass, loopVars)
 		loopVars = if loopVars then table.clone(loopVars) else {}
 		for _, target in node.targets do
 			addNames(target, loopVars)
+		end
+		for _, clause in node.more or {} do
+			reject(clause.iter)
+			for _, target in clause.targets do
+				addNames(target, loopVars)
+			end
 		end
 	elseif kind == "NamedExpr" and loopVars then
 		if inClass then
