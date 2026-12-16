@@ -62,6 +62,10 @@ end]])
 helper("__pybinary", { "__pyNumbers", "__pyrt", "__pyplain" }, [[
 local function __pybinary(op, a, b)
 	if __pyNumbers.isNumeric(a) and __pyNumbers.isNumeric(b) then return __pyNumbers.arithmetic(op, a, b) end
+	local first = type(a) == "table" and getmetatable(a)
+	if first and first.__pybinary then return first.__pybinary(op, a, b) end
+	local second = type(b) == "table" and getmetatable(b)
+	if second and second.__pybinary then return second.__pybinary(op, a, b) end
 	if op == "+" then return __pyrt.add(__pyplain(a), __pyplain(b)) end
 	if op == "*" then return __pyrt.mul(__pyplain(a), __pyplain(b)) end
 	a, b = __pyplain(a), __pyplain(b)
@@ -72,6 +76,12 @@ local function __pybinary(op, a, b)
 end]])
 helper("__pyiadd", { "__pybinary", "__pyrt" }, [[
 local function __pyiadd(a, b)
+	local meta = type(a) == "table" and getmetatable(a)
+	if meta and meta.__pymethod then
+		local inplace = meta.__pymethod("__iadd__")
+		if inplace then return inplace(a, b) end
+		return __pybinary("+", a, b)
+	end
 	if type(a) == "table" and not __pyNumbers.isBoxed(a) then return __pyrt.iadd(a, b) end
 	return __pybinary("+", a, b)
 end]])
@@ -98,13 +108,22 @@ local function __pyeq(a, b)
 	for k in pairs(b) do if rawget(a, k) == nil then return false end end
 	return true
 end]])
-helper("__pylt", { "__pyNumbers" }, [[
+helper("__pylt", { "__pyNumbers", "__pyX" }, [[
 local function __pylt(a, b)
+	local first = type(a) == "table" and getmetatable(a)
+	local second = type(b) == "table" and getmetatable(b)
+	if (first and first.__pycompare) or (second and second.__pycompare) then return __pyX.compare("<", a, b) end
 	if __pyNumbers.isNumeric(a) and __pyNumbers.isNumeric(b) then return __pyNumbers.compare(a, b) == -1 end
 	if type(a) == "string" and type(b) == "string" then return a < b end
 	error("TypeError: these values cannot be ordered", 0)
 end]])
-helper("__pyle", { "__pylt", "__pyeq" }, "local function __pyle(a, b) return __pylt(a, b) or __pyeq(a, b) end")
+helper("__pyle", { "__pylt", "__pyeq", "__pyX" }, [[
+local function __pyle(a, b)
+	local first = type(a) == "table" and getmetatable(a)
+	local second = type(b) == "table" and getmetatable(b)
+	if (first and first.__pycompare) or (second and second.__pycompare) then return __pyX.compare("<=", a, b) end
+	return __pylt(a, b) or __pyeq(a, b)
+end]])
 helper("__pyin", { "__pyrt" }, [[
 local function __pyin(item, container)
 	if type(container) == "table" then
@@ -132,6 +151,8 @@ local function __pyindexset(object, key, value)
 end]])
 helper("__pydelete", { "__pyrt", "__pyget" }, [[
 local function __pydelete(object, key)
+	local meta = type(object) == "table" and getmetatable(object)
+	if meta and meta.__pydelitem then return meta.__pydelitem(object, key) end
 	__pyget(object, key)
 	__pyrt.delete(object, key)
 end]])
@@ -189,6 +210,7 @@ local __pystrings = require(__pyroot.TranslationModule.PythonLibraries.string)
 local __pylistmethods = getmetatable(__pyrt.newList({})).__index
 local function __pycall(object, name, ...)
 	local function missing() error("AttributeError: no method '" .. name .. "' here", 0) end
+	if type(object) == "function" and name == "send" and __pyX.isGenerator(object) then return __pyX.send(object, (...)) end
 	if type(object) == "string" then
 		if name == "join" then
 			local parts = {}
@@ -271,6 +293,7 @@ local function __pyimport(module, library)
 	end })
 end]])
 
+local OPERATOR_METHODS = set("__lt__ __le__ __gt__ __ge__ __add__ __radd__ __iadd__ __sub__ __rsub__ __mul__ __rmul__ __truediv__ __rtruediv__ __floordiv__ __rfloordiv__ __mod__ __rmod__ __pow__ __rpow__ __neg__ __pos__ __abs__ __iter__ __next__ __call__ __delitem__")
 local BINARY = { ["+"] = true, ["-"] = true, ["*"] = true, ["/"] = true, ["//"] = true, ["%"] = true, ["**"] = true }
 local BITWISE = { ["&"] = true, ["|"] = true, ["^"] = true, ["<<"] = true, [">>"] = true }
 
@@ -285,9 +308,11 @@ return function(module, analysis, libraries, root)
 	local usesEnd = false -- print(end=) needs the buffered print everywhere
 	-- Keyword calls to anything but these built-ins need functions that know their parameter names.
 	local usesKeywords = false
+	local defined = {} -- operator methods the script's classes define
 	local STATIC = { enumerate = { "iterable", "start" }, sum = { "iterable", "start" }, round = { "number", "ndigits" }, int = { "x", "base" } }
 	local OPTIONS = { sorted = set("key reverse"), min = set("key default"), max = set("key default"), zip = set("strict") }
 	local function findEnd(node)
+		if node.kind == "FunctionDef" then defined[node.name] = true end
 		if node.kind == "Call" and (#(node.keywords or {}) > 0 or #(node.doubleStarred or {}) > 0) then
 			local id = node.func.kind == "Name" and node.func.id
 			if not (id == "print" or STATIC[id] or OPTIONS[id]) then usesKeywords = true end
@@ -401,7 +426,7 @@ return function(module, analysis, libraries, root)
 	local function builtin(node, id)
 		if id == "print" then return "function(...) " .. use("__pyprint") .. '(" ", ...) end'
 		elseif id == "sum" or id == "min" or id == "max" then return use("__py" .. id)
-		elseif id == "abs" then return use("__pyNumbers") .. ".abs"
+		elseif id == "abs" then return if defined.__abs__ then use("__pyX") .. ".abs" else use("__pyNumbers") .. ".abs"
 		elseif id == "super" then return fail(node, "super is only supported as super().method(...) inside a method")
 		elseif EXTRA_BUILTINS[id] or EXCEPTIONS[id] then return use("__pyX") .. "." .. id
 		end
@@ -747,8 +772,10 @@ return function(module, analysis, libraries, root)
 		elseif kind == "Not" then return "(not " .. test(node.operand) .. ")"
 		elseif kind == "Negate" then
 			if node.operand.kind == "Number" and string.match(node.operand.raw, "^[1-9]%d?%d?%d?%d?%d?%d?%d?$") then return "-" .. node.operand.raw end
-			return use("__pyNumbers") .. ".negate(" .. expr(node.operand) .. ")"
-		elseif kind == "Positive" then return expr(node.operand)
+			return (if defined.__neg__ then use("__pyX") else use("__pyNumbers")) .. ".negate(" .. expr(node.operand) .. ")"
+		elseif kind == "Positive" then
+			if defined.__pos__ then return use("__pyX") .. ".positive(" .. expr(node.operand) .. ")" end
+			return expr(node.operand)
 		elseif kind == "Invert" then
 			return call("__pybinary", '"-"', use("__pyNumbers") .. ".negate(" .. expr(node.operand) .. ")", "1")
 		elseif kind == "Call" then return callExpr(node)
@@ -761,11 +788,36 @@ return function(module, analysis, libraries, root)
 		elseif kind == "Slice" then
 			return call("__pyslice", expr(node.object), if node.start then expr(node.start) else "nil",
 				if node.stop then expr(node.stop) else "nil", if node.step then expr(node.step) else "nil")
-		elseif kind == "List" then return call("__pylist", list(node.elements))
-		elseif kind == "Tuple" then return call("__pytuple", list(node.elements))
-		elseif kind == "Set" then return call("__pyset", list(node.elements))
+		elseif kind == "List" or kind == "Tuple" or kind == "Set" then
+			local starred, pieces = false, {}
+			for _, element in node.elements do
+				if element.kind == "Starred" then starred = true end
+			end
+			if not starred then
+				local maker = if kind == "List" then "__pylist" elseif kind == "Tuple" then "__pytuple" else "__pyset"
+				return call(maker, list(node.elements))
+			end
+			for _, element in node.elements do
+				if element.kind == "Starred" then table.insert(pieces, "true, (" .. expr(element.value) .. ")")
+				else table.insert(pieces, "false, (" .. expr(element) .. ")") end
+			end
+			local packed = use("__pyX") .. ".collect(" .. table.concat(pieces, ", ") .. ")"
+			if kind == "Tuple" then return use("__pyrt") .. ".newTuple(" .. packed .. ")" end
+			local made = use("__pyrt") .. ".newList(" .. packed .. ")"
+			return if kind == "Set" then use("__pyB") .. ".set(" .. made .. ")" else made
 		elseif kind == "Dict" then
 			local out = {}
+			local spread = false
+			for _, pair in node.pairs do
+				if pair.spread then spread = true end
+			end
+			if spread then
+				for _, pair in node.pairs do
+					if pair.spread then table.insert(out, "true, (" .. expr(pair.spread) .. "), nil")
+					else table.insert(out, "false, (" .. expr(pair.key) .. "), (" .. expr(pair.value) .. ")") end
+				end
+				return use("__pyX") .. ".mergeDict(" .. table.concat(out, ", ") .. ")"
+			end
 			for _, pair in node.pairs do
 				if pair.spread then fail(node, "** in a dict is not supported")
 				else
@@ -850,7 +902,8 @@ return function(module, analysis, libraries, root)
 				if #decorators > 0 and not wrapper then fail(member, "only property, staticmethod and classmethod method decorators are supported") end
 				if member.isAsync then fail(member, "async methods are not supported") end
 				if string.match(member.name, "^__.*__$") and member.name ~= "__init__" and member.name ~= "__str__" and member.name ~= "__repr__" and member.name ~= "__enter__" and member.name ~= "__exit__"
-					and member.name ~= "__eq__" and member.name ~= "__len__" and member.name ~= "__bool__" and member.name ~= "__getitem__" and member.name ~= "__setitem__" and member.name ~= "__contains__" then
+					and member.name ~= "__eq__" and member.name ~= "__len__" and member.name ~= "__bool__" and member.name ~= "__getitem__" and member.name ~= "__setitem__" and member.name ~= "__contains__"
+					and not OPERATOR_METHODS[member.name] then
 					fail(member, member.name .. " is not supported")
 				end
 				members[member.name] = true
