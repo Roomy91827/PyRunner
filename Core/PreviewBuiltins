@@ -346,8 +346,18 @@ local function lookup(class, name)
 	return nil
 end
 
+-- Functions that take keyword arguments: function -> binder(keywords, ...positional).
+local defs = setmetatable({}, { __mode = "k" })
+local defNames = setmetatable({}, { __mode = "k" })
+
 local function bind(f, first)
-	return function(...) return f(first, ...) end
+	local bound = function(...) return f(first, ...) end
+	local binder = defs[f]
+	if binder then
+		defs[bound] = function(keywords, ...) return binder(keywords, first, ...) end
+		defNames[bound] = defNames[f]
+	end
+	return bound
 end
 
 -- How a class member looks from `object` (nil when read on the class itself).
@@ -368,16 +378,48 @@ local function missing(class, name)
 	fail("AttributeError: '" .. classes[class].name .. "' object has no attribute '" .. tostring(name) .. "'")
 end
 
+-- One function for every class, so == also works inside lists and between a class and its subclass.
+function B.instanceEquals(a, b)
+	return getmetatable(a).__pyeq(a, b)
+end
+
 function B.newClass(name, base)
 	local class = {}
 	local info = { name = name, base = base, members = {} }
 	classes[class] = info
+
+	function info.allocate()
+		local object = setmetatable({}, info.instance)
+		fields[object] = {}
+		return object
+	end
 
 	local function text(object, first, second)
 		local method = lookup(class, first) or lookup(class, second)
 		return if method then method(object) else "<" .. name .. " object>"
 	end
 	local instance = { __pyclass = class }
+	local function special(method, what)
+		return lookup(class, method) or fail("TypeError: '" .. name .. "' object " .. what)
+	end
+	local function equals(a, b)
+		local method = lookup(class, "__eq__")
+		if method then return py.truthy(method(a, b)) end
+		return rawequal(a, b)
+	end
+	info.instance = instance
+	instance.__pyeq = equals
+	instance.__eq = B.instanceEquals
+	instance.__pylen = function(object) return special("__len__", "has no len()")(object) end
+	instance.__pytruthy = function(object)
+		local method = lookup(class, "__bool__")
+		if method then return method(object) == true end
+		method = lookup(class, "__len__")
+		return method == nil or method(object) ~= 0
+	end
+	instance.__pygetitem = function(object, key) return special("__getitem__", "is not subscriptable")(object, key) end
+	instance.__pysetitem = function(object, key, value) special("__setitem__", "does not support item assignment")(object, key, value) end
+	instance.__pycontains = function(object, item) return py.truthy(special("__contains__", "has no __contains__")(object, item)) end
 	instance.__index = function(object, key)
 		if key == "__class__" then return class end
 		local member = lookup(class, key)
@@ -410,8 +452,7 @@ function B.newClass(name, base)
 		end,
 		__newindex = function(_, key, value) info.members[key] = py.store(value) end,
 		__call = function(_, ...)
-			local object = setmetatable({}, instance)
-			fields[object] = {}
+			local object = info.allocate()
 			local init = lookup(class, "__init__")
 			if init then
 				init(object, ...)
@@ -435,6 +476,234 @@ function B.super(owner, self, name)
 	end
 	if type(member) == "function" then return bind(member, self) end
 	return resolve(member, self, owner)
+end
+
+------------------------------------------------------------ keyword arguments and unpacking
+-- spec: { name, params, positional, optional, defaults, vararg, kwarg }. `body` receives every
+-- parameter in order, then the *args tuple, then the **kwargs dict.
+function B.def(spec, body)
+	local function binder(keywords, ...)
+		local params, positional = spec.params, spec.positional
+		local count = select("#", ...)
+		local values, given, rest = {}, {}, {}
+		for i = 1, math.min(count, positional) do values[i], given[i] = (select(i, ...)), true end
+		if count > positional then
+			if not spec.vararg then fail("TypeError: too many positional arguments for " .. spec.name .. "()") end
+			for i = positional + 1, count do rest[i - positional] = (select(i, ...)) end
+		end
+		rest.n = math.max(count - positional, 0)
+		local extra = if spec.kwarg then py.newDict({}) else nil
+		for i = 1, keywords.n do
+			local name, value = keywords.names[i], keywords.values[i]
+			local at = table.find(params, name)
+			if at then
+				if given[at] then fail("TypeError: " .. spec.name .. "() got multiple values for argument '" .. name .. "'") end
+				values[at], given[at] = value, true
+			elseif extra then
+				py.dictSet(extra, name, value)
+			else
+				fail("TypeError: " .. spec.name .. "() got an unexpected keyword argument '" .. name .. "'")
+			end
+		end
+		for i, name in params do
+			if not given[i] then
+				if not spec.optional[i] then fail("TypeError: " .. spec.name .. "() missing required argument '" .. name .. "'") end
+				values[i] = spec.defaults[i]
+			end
+		end
+		local total = #params
+		if spec.vararg then
+			total += 1
+			values[total] = py.newTuple(rest)
+		end
+		if extra then
+			total += 1
+			values[total] = extra
+		end
+		return body(table.unpack(values, 1, total))
+	end
+	local none = { n = 0, names = {}, values = {} }
+	local function f(...) return binder(none, ...) end
+	defs[f] = binder
+	defNames[f] = spec.name
+	return f
+end
+
+-- Pairs of (name, value); a name of false means the value is a ** mapping.
+function B.kw(...)
+	local keywords = { n = 0, names = {}, values = {} }
+	local function add(name, value)
+		if type(name) ~= "string" then fail("TypeError: keywords must be strings") end
+		if table.find(keywords.names, name) then fail("TypeError: got multiple values for keyword argument '" .. name .. "'") end
+		keywords.n += 1
+		keywords.names[keywords.n], keywords.values[keywords.n] = name, value
+	end
+	for i = 1, select("#", ...), 2 do
+		local name, value = select(i, ...)
+		if name then
+			add(name, value)
+		else
+			if not py.isDict(value) then fail("TypeError: argument after ** must be a mapping") end
+			for _, key in py.iter(value) do add(key, py.load(py.dictGet(value, key))) end
+		end
+	end
+	return keywords
+end
+
+-- Positional arguments given as pairs of (starred, value).
+function B.values(...)
+	local result, n = {}, 0
+	for i = 1, select("#", ...), 2 do
+		local starred, value = select(i, ...)
+		if starred then
+			for _, item in py.iter(value) do
+				n += 1
+				result[n] = py.load(py.store(item))
+			end
+		else
+			n += 1
+			result[n] = value
+		end
+	end
+	return table.unpack(result, 1, n)
+end
+
+function B.callEx(f, keywords, ...)
+	if defs[f] then return defs[f](keywords, ...) end
+	if classes[f] then
+		local init = lookup(f, "__init__")
+		if keywords.n == 0 or not (init and defs[init]) then
+			if keywords.n == 0 then return f(...) end
+			fail("TypeError: keyword arguments are not supported by " .. classes[f].name .. "()")
+		end
+		local object = classes[f].allocate()
+		defs[init](keywords, object, ...)
+		return object
+	end
+	if f == builtins.dict then
+		local result = py.newDict({})
+		if select("#", ...) > 0 then
+			local source = (...)
+			for _, key in py.iter(source) do py.dictSet(result, key, py.load(py.dictGet(source, key))) end
+		end
+		for i = 1, keywords.n do py.dictSet(result, keywords.names[i], keywords.values[i]) end
+		return result
+	end
+	if keywords.n == 0 then return f(...) end
+	return fail("TypeError: keyword arguments are not supported by this function")
+end
+
+function B.split(text, sep, maxsplit)
+	local limit = math.huge
+	if maxsplit ~= nil then
+		local wanted = Numbers.toNumber(maxsplit)
+		if wanted >= 0 then limit = wanted end
+	end
+	local parts = {}
+	if sep == nil then
+		local at = string.find(text, "%S")
+		while at do
+			if #parts >= limit then
+				table.insert(parts, string.sub(text, at))
+				break
+			end
+			local space = string.find(text, "%s", at)
+			table.insert(parts, string.sub(text, at, if space then space - 1 else -1))
+			at = if space then string.find(text, "%S", space) else nil
+		end
+		return py.newList(parts)
+	end
+	if sep == "" then fail("ValueError: empty separator") end
+	local start = 1
+	while #parts < limit do
+		local first, last = string.find(text, sep, start, true)
+		if not first then break end
+		table.insert(parts, string.sub(text, start, first - 1))
+		start = last + 1
+	end
+	table.insert(parts, string.sub(text, start))
+	return py.newList(parts)
+end
+
+local strings = require(TranslationModule.PythonLibraries.string)
+
+-- A method call with keyword arguments. `plain` makes the ordinary, positional call.
+function B.method(plain, object, name, keywords, ...)
+	local function place(names, ...)
+		local slots, n = { ... }, select("#", ...)
+		for i = 1, keywords.n do
+			local at = table.find(names, keywords.names[i])
+			if not at then fail("TypeError: unexpected keyword argument '" .. keywords.names[i] .. "'") end
+			slots[at] = keywords.values[i]
+			n = math.max(n, at)
+		end
+		return table.unpack(slots, 1, n)
+	end
+	if type(object) == "string" then
+		local names = {}
+		if name == "split" then
+			names = { "sep", "maxsplit" }
+		else
+			for i, param in strings.__signatures[name] or {} do
+				if i > 1 then names[i - 1] = param.name end
+			end
+		end
+		return plain(object, name, place(names, ...))
+	end
+	if builtins.isinstance(object, builtins.list) and name == "sort" then
+		local options = {}
+		for i = 1, keywords.n do
+			local key = keywords.names[i]
+			if key ~= "key" and key ~= "reverse" then fail("TypeError: unexpected keyword argument '" .. key .. "'") end
+			options[key] = keywords.values[i]
+		end
+		local ordered = B.sorted(object, options)
+		for i = 1, #ordered do object[i] = ordered[i] end
+		return nil
+	end
+	if py.isDict(object) and name == "update" then
+		if select("#", ...) > 0 then
+			local source = (...)
+			for _, key in py.iter(source) do py.dictSet(object, key, py.load(py.dictGet(source, key))) end
+		end
+		for i = 1, keywords.n do py.dictSet(object, keywords.names[i], keywords.values[i]) end
+		return nil
+	end
+	return B.callEx(object[name], keywords, ...)
+end
+
+------------------------------------------------------------ generators
+local YIELD = {}
+
+function B.yield(value)
+	return coroutine.yield(YIELD, value)
+end
+
+function B.yieldFrom(source)
+	for _, item in py.iter(source) do coroutine.yield(YIELD, py.load(py.store(item))) end
+end
+
+function B.generator(body)
+	local thread = coroutine.create(body)
+	local done = false
+	return iteratorOf("generator", function()
+		if done then return nil end
+		local ok, mark, value = coroutine.resume(thread)
+		if not ok then
+			done = true
+			error(mark, 0)
+		end
+		if coroutine.status(thread) == "dead" then
+			done = true
+			return nil
+		end
+		if mark ~= YIELD then
+			done = true
+			task.cancel(thread)
+			fail("RuntimeError: waiting inside a generator is not supported by the Luau preview")
+		end
+		return py.store(value)
+	end)
 end
 
 ------------------------------------------------------------ attributes and types
@@ -487,6 +756,7 @@ end
 
 function B.nameOf(value)
 	if classes[value] then return classes[value].name end
+	if defNames[value] then return defNames[value] end
 	if type(value) == "function" then return builtins.__typenames[value] or debug.info(value, "n") end
 	return value.__name__
 end
