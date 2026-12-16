@@ -437,10 +437,29 @@ local View = Split:Clone()
 View.Name = "ViewLuau"
 View.Text = "View Luau"
 View.Size = UDim2.fromScale(0.13, 1)
-StatusLabel.LayoutOrder = Split.LayoutOrder + 2
+StatusLabel.LayoutOrder = Split.LayoutOrder + 3
 StatusLabel.Size = UDim2.fromScale(0.16, 1)
 View.LayoutOrder = Split.LayoutOrder + 1
 View.Parent = OptionsFrame
+
+-- "Find" opens the search bar of the tab in front (Ctrl+F does the same).
+-- It takes its room from the buttons that had some to spare.
+local Find = Split:Clone()
+Find.Name = "Find"
+Find.Text = "Find"
+Find.Size = UDim2.fromScale(0.08, 1)
+Find.LayoutOrder = Split.LayoutOrder + 2
+Find.Parent = OptionsFrame
+
+Run.Size = UDim2.fromScale(0.11, 1)
+Stop.Size = UDim2.fromScale(0.11, 1)
+Clear.Size = UDim2.fromScale(0.12, 1)
+
+Find.Activated:Connect(function()
+	if Active then
+		Active.Editor.Search:Toggle()
+	end
+end)
 
 View.Activated:Connect(function()
 	if not Active then
@@ -493,6 +512,24 @@ table.insert(ServiceConnections, UserInputService.InputBegan:Connect(function(Ke
 
 			RunProgram()
 		end
+	end
+end))
+
+-- Ctrl+F opens the find bar of the tab in front. It is checked apart from the
+-- shortcut above because a focused editor reports its keys as already handled.
+table.insert(ServiceConnections, UserInputService.InputBegan:Connect(function(Key)
+	if Key.KeyCode ~= Enum.KeyCode.F or not Active then
+		return
+	end
+
+	if not MainFrame.Visible or Minimized then
+		return
+	end
+
+	if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl)
+		or UserInputService:IsKeyDown(Enum.KeyCode.RightControl) then
+
+		Active.Editor.Search:Open()
 	end
 end))
 
@@ -745,7 +782,7 @@ local function applyTextScale()
 	-- Title bar and toolbar share one size: the largest that fits every label.
 	local UISize = math.floor(RowHeight * ROW_TEXT_RATIO)
 
-	for _, Button in { Run, Stop, Clear, ClearOutput, Split } do
+	for _, Button in { Run, Stop, Clear, ClearOutput, Split, Find } do
 		UISize = fitTextSize(
 			Button.Text,
 			Button.FontFace,
@@ -794,6 +831,7 @@ local function applyTextScale()
 	Clear.TextSize = UISize
 	ClearOutput.TextSize = UISize
 	Split.TextSize = UISize
+	Find.TextSize = UISize
 	StatusLabel.TextSize = StatusSize
 
 	-- Every tab keeps its output at the same size, visible or not.
