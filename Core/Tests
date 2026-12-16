@@ -672,6 +672,26 @@ print(a.l, b.l, copy.copy(Q()), copy.deepcopy(Q()))]=], "[1, 2] [1] c d" },
 	{ "import io\nimport json\nf = io.StringIO('héllo')\nprint(f.read(2), f.tell(), f.write('LL'), f.getvalue())\nf.seek(0)\nprint(f.read(), repr(f.read()))\nf.truncate(1)\nprint(f.getvalue())", "hé 2 2 héLLo|héLLo ''|h" },
 	{ "import io\nimport json\ntry:\n    json.load(io.StringIO('[1,'))\nexcept json.JSONDecodeError as e:\n    print(e)", "Expecting value: line 1 column 4 (char 3)" },
 	{ "import io\nimport json\ntry:\n    json.dump(1, 5)\nexcept AttributeError:\n    print('AttributeError')", "AttributeError" },
+	-- callable, getattr, hasattr, setattr, delattr
+	{ "class A:\n    pass\nclass C:\n    def __call__(self):\n        return 1\ndef f():\n    pass\nprint(callable(f), callable(print), callable(A), callable(C()), callable(A()), callable(1), callable('x'), callable(None), callable([1].append))", "True True True True False False False False True" },
+	{ "class A:\n    k = 1\n    def __init__(self):\n        self.x = None\n    def m(self, n=2):\n        return n\na = A()\nprint(getattr(a, 'x', 5), getattr(a, 'y', 5), getattr(a, 'y', None), getattr(a, 'm')(n=7), getattr(A, 'k'), getattr('ab', 'upper')())", "None 5 None 7 1 AB" },
+	{ "class A:\n    pass\ntry:\n    getattr(A(), 'nope')\nexcept AttributeError:\n    print('missing')", "missing" },
+	{ "class A:\n    @property\n    def bad(self):\n        raise ValueError('boom')\ntry:\n    getattr(A(), 'bad', 1)\nexcept ValueError as e:\n    print(e)", "boom" },
+	{ "class A:\n    pass\na = A()\nsetattr(a, 'v', 3)\nprint(hasattr(a, 'v'), a.v, hasattr(a, 'w'))\ndelattr(a, 'v')\nprint(hasattr(a, 'v'))", "True 3 False|False" },
+	{ "print(getattr(workspace, 'NoSuchChild', 'd'), hasattr(workspace, 'Name'))", "d True" },
+	-- lru_cache / cache with keyword arguments
+	{ "from functools import lru_cache\n@lru_cache\ndef f(a, b=1):\n    print('run')\n    return a + b\nprint(f(1, b=2), f(1, b=2), f(a=1, b=2))\nprint(f.cache_info()['hits'])", "run|run|3 3 3|1" },
+	{ "import functools\n@functools.cache\ndef f(**kw):\n    print('run')\n    return sorted(kw)\nprint(f(a=1, b=2), f(a=1, b=2), f(b=2, a=1))", "run|run|['a', 'b'] ['a', 'b'] ['a', 'b']" },
+	{ "import functools\nclass A:\n    def __init__(self, n):\n        self.n = n\n    @functools.lru_cache(maxsize=None)\n    def get(self, k=0):\n        print('run', self.n)\n        return self.n + k\na = A(1)\nb = A(2)\nprint(a.get(k=1), a.get(k=1), b.get(k=1))", "run 1|run 2|2 2 3" },
+	{ "from functools import lru_cache\n@lru_cache(maxsize=None)\ndef f(n):\n    return n if n < 2 else f(n=n - 1) + f(n - 2)\nprint(f(n=30), f.cache_parameters()['maxsize'])", "832040 None" },
+	-- singledispatch and singledispatchmethod registration
+	{ "from functools import singledispatch\n@singledispatch\ndef f(x, tag=''):\n    return 'object' + tag\n@f.register\ndef _(x: int, tag=''):\n    return 'int' + tag\n@f.register(str)\ndef _(x, tag=''):\n    return 'str' + tag\nf.register(list, lambda x, tag='': 'list' + tag)\nprint(f(1), f('a'), f([]), f(2.5), f(True), f(1, tag='!'))", "int str list object int int!" },
+	{ "from functools import singledispatch\nclass A:\n    pass\nclass B(A):\n    pass\n@singledispatch\ndef f(x):\n    return 'o'\n@f.register(A)\ndef _(x):\n    return 'A'\n@f.register(type(None))\ndef _(x):\n    return 'none'\n@f.register(float)\ndef _(x):\n    return 'float'\nprint(f(B()), f(A()), f(None), f(2.0), f(2), f.dispatch(B)(0))", "A A none float o A" },
+	{ "import functools\nclass A:\n    name = 'a'\n    @functools.singledispatchmethod\n    def f(self, x, extra=''):\n        return self.name + ' object' + extra\n    @f.register\n    def _(self, x: int, extra=''):\n        return self.name + ' int' + extra\n    @f.register(str)\n    def _(self, x, extra=''):\n        return self.name + ' str' + extra\na = A()\nprint(a.f(1), a.f('s'), a.f(None), a.f(1, extra='!'), sep=',')", "a int,a str,a object,a int!" },
+	-- issubclass and id
+	{ "class A:\n    pass\nclass B(A):\n    pass\nprint(issubclass(B, A), issubclass(A, B), issubclass(bool, int), issubclass(int, (str, int)), issubclass(B, object))", "True False True True True" },
+	{ "try:\n    issubclass(1, int)\nexcept TypeError:\n    print('TypeError')", "TypeError" },
+	{ "class A:\n    pass\nx = A()\ny = x\nprint(id(x) == id(y), id(x) == id(A()), id(None) == id(None), id(5) == id(5), id(5) == id('5'))", "True False True True False" },
 }
 
 return function(Interpreter)
