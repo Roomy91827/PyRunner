@@ -970,6 +970,8 @@ end
 -- Weak keys so wrapped functions are collected with their wrappers.
 py.fnAttributes = setmetatable({}, { __mode = "k" })
 py.functionNames = setmetatable({}, { __mode = "k" }) -- function -> __name__, for <function name at 0x...>
+py.keywordCalls = setmetatable({}, { __mode = "k" }) -- Luau wrapper -> function(args, names, values, invoke) for calls with keywords
+py.classInfo = setmetatable({}, { __mode = "k" }) -- preview class -> { name, base }
 py.bindable = setmetatable({}, { __mode = "k" }) -- Luau functions that bind to the instance like Python methods (functools.cache wrappers)
 
 -- Dicts, lists and tuples that behave differently (collections): object -> description,
