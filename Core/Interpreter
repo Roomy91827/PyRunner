@@ -1981,6 +1981,10 @@ local function newState(options)
 		end
 		walk(node.element)
 		for _, filter in node.filters do walk(filter) end
+		for _, clause in node.more or {} do
+			walk(clause.iter)
+			for _, filter in clause.filters do walk(filter) end
+		end
 		return found
 	end
 
@@ -1993,12 +1997,45 @@ local function newState(options)
 			elseif target.kind == "Tuple" or target.kind == "List" then for _, e in target.elements do add(e) end end
 		end
 		for _, target in node.targets do add(target) end
+		for _, clause in node.more or {} do
+			for _, target in clause.targets do add(target) end
+		end
 		return names
 	end
 
 	function model.bindTargets(node, scope, item)
 		local target = if #node.targets == 1 then node.targets[1] else { kind = "Tuple", elements = node.targets }
 		assign(target, py.load(item), scope)
+	end
+
+	-- Runs the `for` clauses of a comprehension as nested loops: the first over `source`, each later
+	-- one over its own iterable, evaluated inside the comprehension scope. `emit` is called once for
+	-- every combination whose `if` tests all pass.
+	function model.compLoop(node, compScope, source, emit)
+		local more = node.more
+		local function passes(filters)
+			for _, filter in filters do
+				if not py.truthy(evaluate(filter, compScope)) then return false end
+			end
+			return true
+		end
+		local function loop(index, iterator, targets, filters)
+			for _, item in py.iter(iterator) do
+				step(node)
+				assign(if #targets == 1 then targets[1] else { kind = "Tuple", elements = targets }, py.load(item), compScope)
+				if passes(filters) then
+					local clause = more and more[index]
+					if clause then
+						local nested = evaluate(clause.iter, compScope)
+						nested = if clause.isAsync then model.asyncIterator(nested, compScope, node) else iterable(nested)
+						loop(index + 1, nested, clause.targets, clause.filters)
+					else
+						emit()
+					end
+				end
+			end
+		end
+		loop(1, source, node.targets, node.filters)
 	end
 
 	-- Each running generator's resume function, for `yield from`.
@@ -2397,7 +2434,74 @@ local function newState(options)
 		return class ~= nil and table.find(class.__mro, base) ~= nil
 	end
 
+	-- printf-style "text %d" % values
+	local function percentFormat(template, values)
+		local list = if isTuple(values) then values else nil
+		local used, out, at = 0, {}, 1
+		while true do
+			local first = string.find(template, "%", at, true)
+			if not first then break end
+			table.insert(out, string.sub(template, at, first - 1))
+			local key, flags, width, precision, kind, after = string.match(template, "^%%(%b())([-+ #0]*)(%d*)(%.?%d*)(.)()", first)
+			if not key then
+				flags, width, precision, kind, after = string.match(template, "^%%([-+ #0]*)(%d*)(%.?%d*)(.)()", first)
+			end
+			if not kind then fail("ValueError: incomplete format") end
+			at = after
+			if kind == "%" then
+				table.insert(out, "%")
+				continue
+			end
+			if not string.find("srdiuxXoeEfFgGc", kind, 1, true) then fail("ValueError: unsupported format character '" .. kind .. "'") end
+			if #width > 2 or #precision > 3 then fail("ValueError: format width or precision is too large") end
+			local value
+			if key then
+				if not py.isDict(values) then fail("TypeError: format requires a mapping") end
+				local name = string.sub(key, 2, -2)
+				local stored = py.dictGet(values, name)
+				if stored == nil then failWith("KeyError", name) end
+				value = py.load(stored)
+			else
+				used += 1
+				if list then
+					if used > #list then fail("TypeError: not enough arguments for format string") end
+					value = py.load(list[used])
+				else
+					if used > 1 then fail("TypeError: not enough arguments for format string") end
+					value = values
+				end
+			end
+			if kind == "s" or kind == "r" then
+				local text = if kind == "s" then str(value) else reprValue(value)
+				if precision ~= "" then text = string.sub(text, 1, tonumber(string.sub(precision, 2)) or 0) end
+				local pad = string.rep(" ", math.max((tonumber(width) or 0) - (utf8.len(text) or #text), 0))
+				table.insert(out, if string.find(flags, "-", 1, true) then text .. pad else pad .. text)
+			elseif kind == "c" then
+				table.insert(out, if type(value) == "string" then value else utf8.char(Numbers.toNumber(value)))
+			else
+				if not isNumeric(value) then fail("TypeError: %" .. kind .. " format: a number is required, not " .. typeName(value)) end
+				local integral = kind == "d" or kind == "i" or kind == "u"
+				if integral and Numbers.isBig(value) and flags == "" and width == "" then
+					table.insert(out, str(value))
+					continue
+				end
+				local number = Numbers.toNumber(value)
+				if integral then number = (math.modf(number)) end
+				if (kind == "x" or kind == "X" or kind == "o") and (Numbers.isFloat(value) or number < 0) then
+					fail("TypeError: %" .. kind .. " needs a non-negative integer here")
+				end
+				table.insert(out, string.format("%" .. flags .. width .. precision .. (if integral then "d" else kind), number))
+			end
+		end
+		if list and used < #list then fail("TypeError: not all arguments converted during string formatting") end
+		table.insert(out, string.sub(template, at))
+		local result = table.concat(out)
+		sized(#result, MAX_TEXT)
+		return result
+	end
+
 	local function binary(op, a, b, inPlace)
+		if op == "%" and type(a) == "string" then return percentFormat(a, b) end
 		local dunder = DUNDERS[op]
 		if dunder and (classOf(a) or classOf(b)) then
 			local found, result
@@ -2588,6 +2692,8 @@ local function newState(options)
 		return py.get(object, key)
 	end
 
+	model.getItem = getItem
+
 	local function arguments(node, scope)
 		local args, kw = { n = 0 }, {}
 
@@ -2681,41 +2787,17 @@ local function newState(options)
 				return model.coroutines.asyncGenerator(function(suspend)
 					compScope.suspend, compScope.thread = suspend, coroutine.running()
 					if node.isAsync then source = model.asyncIterator(source, compScope, node) end
-					for _, item in py.iter(source) do
-						step(node)
-						model.bindTargets(node, compScope, item)
-						local passed = true
-						for _, filter in node.filters do
-							if not py.truthy(evaluate(filter, compScope)) then
-								passed = false
-								break
-							end
-						end
-						if passed then suspend({ yielded = true, value = evaluate(node.element, compScope) }) end
-					end
+					model.compLoop(node, compScope, source, function()
+						suspend({ yielded = true, value = evaluate(node.element, compScope) })
+					end)
 					return nil
 				end)
 			end
 
 			local thread = coroutine.create(function()
-				for _, item in py.iter(source) do
-					step(node)
-
-					model.bindTargets(node, compScope, item)
-
-					local passed = true
-
-					for _, filter in node.filters do
-						if not py.truthy(evaluate(filter, compScope)) then
-							passed = false
-							break
-						end
-					end
-
-					if passed then
-						coroutine.yield(evaluate(node.element, compScope))
-					end
-				end
+				model.compLoop(node, compScope, source, function()
+					coroutine.yield(evaluate(node.element, compScope))
+				end)
 			end)
 
 			local context = {
@@ -2784,25 +2866,10 @@ local function newState(options)
 
 			local result = {}
 
-			for _, item in py.iter(source) do
-				step(node)
-
-				model.bindTargets(node, compScope, item)
-
-				local passed = true
-
-				for _, filter in node.filters do
-					if not py.truthy(evaluate(filter, compScope)) then
-						passed = false
-						break
-					end
-				end
-
-				if passed then
-					table.insert(result, py.store(evaluate(node.element, compScope)))
-					sized(#result, MAX_ITEMS)
-				end
-			end
+			model.compLoop(node, compScope, source, function()
+				table.insert(result, py.store(evaluate(node.element, compScope)))
+				sized(#result, MAX_ITEMS)
+			end)
 
 			return py.newList(result)
 
@@ -2819,26 +2886,11 @@ local function newState(options)
 
 			local result = py.newSet(false)
 
-			for _, item in py.iter(source) do
-				step(node)
-
-				model.bindTargets(node, compScope, item)
-
-				local passed = true
-
-				for _, filter in node.filters do
-					if not py.truthy(evaluate(filter, compScope)) then
-						passed = false
-						break
-					end
-				end
-
-				if passed then
-					local value = py.store(evaluate(node.element, compScope))
-					py.setAdd(result, value)
-					sized(#result.list, MAX_ITEMS)
-				end
-			end
+			model.compLoop(node, compScope, source, function()
+				local value = py.store(evaluate(node.element, compScope))
+				py.setAdd(result, value)
+				sized(#result.list, MAX_ITEMS)
+			end)
 
 			return result
 
@@ -2855,28 +2907,13 @@ local function newState(options)
 
 			local result = py.newDict({})
 
-			for _, item in py.iter(source) do
-				step(node)
+			model.compLoop(node, compScope, source, function()
+				local key = evaluate(node.key, compScope)
+				local value = py.store(evaluate(node.value, compScope))
 
-				model.bindTargets(node, compScope, item)
-
-				local passed = true
-
-				for _, filter in node.filters do
-					if not py.truthy(evaluate(filter, compScope)) then
-						passed = false
-						break
-					end
-				end
-
-				if passed then
-					local key = evaluate(node.key, compScope)
-					local value = py.store(evaluate(node.value, compScope))
-
-					py.dictSet(result, model.dictKey(result, key), value)
-					sized(#py.dictKeys(result), MAX_ITEMS)
-				end
-			end
+				py.dictSet(result, model.dictKey(result, key), value)
+				sized(#py.dictKeys(result), MAX_ITEMS)
+			end)
 
 			return result
 
@@ -2912,7 +2949,7 @@ local function newState(options)
 				if p.kind == "text" then table.insert(parts, p.value)
 				else
 					local v = evaluate(p.expression, scope)
-					if p.repr then table.insert(parts, reprValue(v)) -- f"{x=}"
+					if p.repr then table.insert(parts, if p.spec and p.spec ~= "" then py.format(reprValue(v), p.spec) else reprValue(v)) -- f"{x!r}" and f"{x=}"
 					elseif model.hasMethod(v, "__format__") then
 						table.insert(parts, globals.format(v, p.spec))
 					elseif p.spec then
@@ -3021,6 +3058,10 @@ local function newState(options)
 		local a = target.start and evaluate(target.start, scope)
 		local b = target.stop and evaluate(target.stop, scope)
 		local c = target.step and evaluate(target.step, scope)
+		model.spliceSlice(object, a, b, c, value, deleting)
+	end
+
+	function model.spliceSlice(object, a, b, c, value, deleting)
 		if classOf(object) then
 			local name = if deleting then "__delitem__" else "__setitem__"
 			if not model.hasMethod(object, name) then fail("TypeError: object does not support slice " .. (if deleting then "deletion" else "assignment")) end
@@ -4039,6 +4080,12 @@ def as_completed(aws, *, timeout=None):
 	
 	S.globals = globals
 	S.import = import
+	S.attribute = attribute
+	S.binary = binary
+	S.spliceSlice = model.spliceSlice
+	S.call = function(fn, args, kw) return call(fn, args, kw) end
+	S.getItem = function(object, key) return model.getItem(object, key) end
+	S.equal = equal
 	return S
 end
 
@@ -4046,6 +4093,14 @@ end
 -- modules it may import. These are what the interpreter itself uses.
 function Interpreter.globals()
 	return newState({ output = function() end, onDone = function() end }).globals
+end
+
+-- For the preview's generated Luau: the methods, operators and slice assignment that Run uses,
+-- from a state that has no program of its own.
+function Interpreter.bridge()
+	local S = newState({ output = print, onDone = function() end, maxSteps = math.huge })
+	return { attribute = S.attribute, binary = S.binary, spliceSlice = S.spliceSlice,
+		import = S.import, call = S.call, getItem = S.getItem, equal = S.equal }
 end
 
 function Interpreter.libraries()
