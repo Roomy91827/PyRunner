@@ -30,6 +30,9 @@ local CASES = {
 	{ "try:\n    print(1/0)\nexcept Exception as e:\n    print(e)\nfinally:\n    print('done')", "division by zero|done" },
 	{ "print(1, 2, sep='', end='!')\nprint('x')", "12!x" },
 	{ "print([1] == [1], None, list(map(lambda v: v * 2, [1,2])))", "True None [2, 4]" },
+	-- comprehensions with several `for` clauses
+	{ "matrix = [[1, 2], [3, 4], [5]]\nflattened = [\n    number\n    for row in matrix\n    for number in row\n]\nprint(flattened)", "[1, 2, 3, 4, 5]" },
+	{ "print([(x, y) for x in range(3) if x != 1 for y in range(x + 1) if y != 1], {a + b for a in range(2) for b in range(2)}, {k: v for k in 'ab' for v in range(2)}, sum(i * j for i in range(3) for j in range(3)))", "[(0, 0), (2, 0), (2, 2)] {0, 1, 2} {'a': 1, 'b': 1} 9" },
 	-- expected failures: second field is a fragment of the error
 	{ "if True\n    pass", error = "line 1" },
 	{ "x = 1 + 'a'", error = "TypeError" },
