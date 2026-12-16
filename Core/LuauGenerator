@@ -59,20 +59,14 @@ local function __pyplainall(...)
 	for i = 1, args.n do args[i] = __pyplain(args[i]) end
 	return __pyunpackall(args, 1, args.n)
 end]])
-helper("__pybinary", { "__pyNumbers", "__pyrt", "__pyplain" }, [[
-local function __pybinary(op, a, b)
+helper("__pybinary", { "__pyNumbers", "__pyX" }, [[
+local function __pybinary(op, a, b, inPlace)
 	if __pyNumbers.isNumeric(a) and __pyNumbers.isNumeric(b) then return __pyNumbers.arithmetic(op, a, b) end
 	local first = type(a) == "table" and getmetatable(a)
 	if first and first.__pybinary then return first.__pybinary(op, a, b) end
 	local second = type(b) == "table" and getmetatable(b)
 	if second and second.__pybinary then return second.__pybinary(op, a, b) end
-	if op == "+" then return __pyrt.add(__pyplain(a), __pyplain(b)) end
-	if op == "*" then return __pyrt.mul(__pyplain(a), __pyplain(b)) end
-	a, b = __pyplain(a), __pyplain(b)
-	if type(a) == "string" or type(b) == "string" then error("TypeError: unsupported operand type(s) for " .. op, 0) end
-	if op == "-" then return a - b elseif op == "/" then return a / b elseif op == "//" then return a // b
-	elseif op == "%" then return a % b end
-	return a ^ b
+	return __pyX.operate(op, a, b, inPlace)
 end]])
 helper("__pyiadd", { "__pybinary", "__pyrt" }, [[
 local function __pyiadd(a, b)
@@ -85,8 +79,10 @@ local function __pyiadd(a, b)
 	if type(a) == "table" and not __pyNumbers.isBoxed(a) then return __pyrt.iadd(a, b) end
 	return __pybinary("+", a, b)
 end]])
-helper("__pyeq", { "__pyNumbers", "__pyrt" }, [[
+helper("__pyeq", { "__pyNumbers", "__pyrt", "__pyX" }, [[
 local function __pyeq(a, b)
+	local viewA = type(a) == "table" and getmetatable(a) == __pyrt.ViewMeta
+	if viewA or (type(b) == "table" and getmetatable(b) == __pyrt.ViewMeta) then return __pyX.equal(a, b) end
 	local first = type(a) == "table" and getmetatable(a)
 	if first and first.__pyeq then return first.__pyeq(a, b) end
 	local second = type(b) == "table" and getmetatable(b)
@@ -136,6 +132,7 @@ local function __pyin(item, container)
 end]])
 helper("__pyget", { "__pyrt", "__pyplain", "__pyX" }, [[
 local function __pyget(object, key)
+	if __pyX.isForeign(object) then return __pyX.getItem(object, key) end
 	local meta = type(object) == "table" and getmetatable(object)
 	if meta and meta.__pygetitem then return meta.__pygetitem(object, __pyplain(key)) end
 	if __pyX.isSlice(key) then return __pyrt.slice(object, __pyplain(key.start), __pyplain(key.stop), __pyplain(key.step)) end
@@ -156,8 +153,10 @@ local function __pydelete(object, key)
 	__pyget(object, key)
 	__pyrt.delete(object, key)
 end]])
-helper("__pyslice", { "__pyrt", "__pyplain" }, [[
+helper("__pyslice", { "__pyrt", "__pyplain", "__pyX" }, [[
 local function __pyslice(object, a, b, c)
+	local meta = type(object) == "table" and getmetatable(object)
+	if meta and meta.__pygetitem then return meta.__pygetitem(object, __pyX.slice(a, b, c)) end
 	return __pyrt.slice(object, __pyplain(a), __pyplain(b), __pyplain(c))
 end]])
 helper("__pysetattr", { "__pyplain" }, [[
@@ -205,62 +204,21 @@ for _, extreme in { { "__pymin", "__pylt(value, best)" }, { "__pymax", "__pylt(b
 	return best
 end]])
 end
-helper("__pycall", { "__pyrt", "__pyplain", "__pyplainall", "__pylt", "__pyeq", "__pyX" }, [[
-local __pystrings = require(__pyroot.TranslationModule.PythonLibraries.string)
+helper("__pycall", { "__pyrt", "__pylt", "__pyplainall", "__pyX" }, [[
 local __pylistmethods = getmetatable(__pyrt.newList({})).__index
 local function __pycall(object, name, ...)
-	local function missing() error("AttributeError: no method '" .. name .. "' here", 0) end
 	if type(object) == "function" and name == "send" and __pyX.isGenerator(object) then return __pyX.send(object, (...)) end
-	if type(object) == "string" then
-		if name == "join" then
-			local parts = {}
-			for _, part in __pyrt.iter((...)) do
-				if type(part) ~= "string" then error("TypeError: join() needs strings", 0) end
-				table.insert(parts, part)
-			end
-			return table.concat(parts, object)
-		end
-		if name == "split" then
-			return __pyX.split(object, ...)
-		end
-		local f = rawget(__pystrings, name) or (name == "upper" and string.upper) or (name == "lower" and string.lower) or missing()
-		return f(object, __pyplainall(...))
-	end
-	if type(object) ~= "table" then return object[name](object, __pyplainall(...)) end
-	local meta = getmetatable(object)
-	if meta == nil then return object[name](__pyplainall(...)) end
-	if __pyrt.isDict(object) then
-		if name == "keys" or name == "values" or name == "items" then return __pyrt.newView(object, name) end
-		if name == "get" then return meta.__index.get(object, ...) end
-		return missing()
-	end
-	if meta == __pyrt.SetMeta then
-		if object.frozen then return missing() end
-		if name == "add" then return __pyrt.setAdd(object, (...)) end
-		if name == "discard" then __pyrt.setRemove(object, (...)) return nil end
-		if name == "remove" then
-			if not __pyrt.setRemove(object, (...)) then error("KeyError", 0) end
-			return nil
-		end
-		return missing()
-	end
-	if meta.__index == __pylistmethods then
-		if name == "insert" then
-			local at, value = ...
-			at = __pyplain(at)
-			if at < 0 then at = math.max(at + #object, 0) end
-			table.insert(object, math.min(at, #object) + 1, __pyrt.store(value))
-			return nil
-		end
-		if name == "sort" then
-			if select("#", ...) > 0 then error("TypeError: sort() arguments are not supported", 0) end
+	if __pyX.isBuiltinValue(object) then
+		-- sort() compares here, so that the script's own classes can be ordered.
+		local meta = type(object) == "table" and getmetatable(object)
+		if name == "sort" and meta and meta.__index == __pylistmethods then
 			table.sort(object, __pylt)
 			return nil
 		end
-		if name == "pop" then return __pylistmethods.pop(object, __pyplain((...))) end
-		return (__pylistmethods[name] or missing())(object, ...)
+		return __pyX.builtinMethod(object, name, ...)
 	end
-	if __pyrt.isTuple(object) then return (meta.__index[name] or missing())(object, ...) end
+	if type(object) ~= "table" then return object[name](object, __pyplainall(...)) end
+	if getmetatable(object) == nil then return object[name](__pyplainall(...)) end
 	return object[name](...)
 end]])
 -- Mirrors the Interpreter's int/float adaptation of the math, random and time libraries.
@@ -293,7 +251,8 @@ local function __pyimport(module, library)
 	end })
 end]])
 
-local OPERATOR_METHODS = set("__lt__ __le__ __gt__ __ge__ __add__ __radd__ __iadd__ __sub__ __rsub__ __mul__ __rmul__ __truediv__ __rtruediv__ __floordiv__ __rfloordiv__ __mod__ __rmod__ __pow__ __rpow__ __neg__ __pos__ __abs__ __iter__ __next__ __call__ __delitem__")
+local OPERATOR_METHODS = set("__lt__ __le__ __gt__ __ge__ __add__ __radd__ __iadd__ __sub__ __rsub__ __mul__ __rmul__ __truediv__ __rtruediv__ __floordiv__ __rfloordiv__ __mod__ __rmod__ __pow__ __rpow__ __neg__ __pos__ __abs__ __and__ __rand__ __iand__ __or__ __ror__ __ior__ __xor__ __rxor__ __ixor__ __lshift__ __rlshift__ __ilshift__ __rshift__ __rrshift__ __irshift__ __invert__ __iter__ __next__ __call__ __delitem__")
+local VALUE_METHODS = set("get index count upper lower strip append add")
 local BINARY = { ["+"] = true, ["-"] = true, ["*"] = true, ["/"] = true, ["//"] = true, ["%"] = true, ["**"] = true }
 local BITWISE = { ["&"] = true, ["|"] = true, ["^"] = true, ["<<"] = true, [">>"] = true }
 
@@ -303,6 +262,8 @@ return function(module, analysis, libraries, root)
 	local counter = 0
 	local loops, classes = {}, {} -- enclosing loops and methods
 	local inFunction = false
+	local foreign = {} -- names imported from a library that only exists inside the Interpreter
+	local usesForeign = false
 	local tries = {} -- enclosing try / with blocks, whose bodies are pcall'd functions
 	local handled = {} -- names of the exceptions being handled, for a bare `raise`
 	local usesEnd = false -- print(end=) needs the buffered print everywhere
@@ -312,7 +273,15 @@ return function(module, analysis, libraries, root)
 	local STATIC = { enumerate = { "iterable", "start" }, sum = { "iterable", "start" }, round = { "number", "ndigits" }, int = { "x", "base" } }
 	local OPTIONS = { sorted = set("key reverse"), min = set("key default"), max = set("key default"), zip = set("strict") }
 	local function findEnd(node)
-		if node.kind == "FunctionDef" then defined[node.name] = true end
+		if node.kind == "FunctionDef" or node.kind == "ClassDef" then defined[node.name] = true end
+		if node.kind == "Import" then
+			for _, item in node.names do
+				if not STANDALONE[item.module] then usesForeign = true end
+			end
+		elseif node.kind == "ImportFrom" and not STANDALONE[node.module] then
+			usesForeign = true
+			for _, item in node.names do foreign[item.alias or item.name] = true end
+		end
 		if node.kind == "Call" and (#(node.keywords or {}) > 0 or #(node.doubleStarred or {}) > 0) then
 			local id = node.func.kind == "Name" and node.func.id
 			if not (id == "print" or STATIC[id] or OPTIONS[id]) then usesKeywords = true end
@@ -559,7 +528,11 @@ return function(module, analysis, libraries, root)
 			and analysis.kind[func] ~= "local" then
 			return name(func) .. "(" .. expr(node.args[1], true) .. ")"
 		end
-		if isGlobal(func, "dict") and #node.args > 0 then return fail(node, "dict() with arguments is not supported") end
+		if isGlobal(func, "dict") and #node.args > 0 then return use("__pyX") .. ".invoke(" .. expr(func) .. ", " .. arguments(node.args) .. ")" end
+		-- With such a library in use, any variable may hold one of its classes (a namedtuple, say).
+		if func.kind == "Name" and (foreign[func.id] or (usesForeign and analysis.kind[func] == "local" and not defined[func.id])) then
+			return use("__pyX") .. ".invoke(" .. expr(func) .. (if #node.args > 0 then ", " .. arguments(node.args) else "") .. ")"
+		end
 		local callee = expr(func)
 		if func.kind ~= "Name" then callee = "(" .. callee .. ")" end
 		if string.sub(callee, 1, 9) == "function(" then callee = "(" .. callee .. ")" end
@@ -570,6 +543,12 @@ return function(module, analysis, libraries, root)
 		return callee .. "(" .. args .. ")"
 	end
 
+	local function sliceStore(target, value, deleting)
+		local function bound(node) return if node then expr(node) else "nil" end
+		return use("__pyX") .. ".setSlice(" .. expr(target.object) .. ", " .. bound(target.start) .. ", " .. bound(target.stop)
+			.. ", " .. bound(target.step) .. ", " .. value .. (if deleting then ", true" else "") .. ")"
+	end
+
 	local function assignTarget(target, value, out, declare)
 		local kind = target.kind
 		if kind == "Name" then
@@ -578,14 +557,23 @@ return function(module, analysis, libraries, root)
 			table.insert(out, call("__pysetattr", expr(target.object), quote(target.name), value))
 		elseif kind == "Index" then
 			table.insert(out, call("__pyindexset", expr(target.object), expr(target.index), value))
+		elseif kind == "Slice" then
+			table.insert(out, sliceStore(target, value, false))
 		elseif kind == "Tuple" or kind == "List" then
-			local temps = {}
-			for _, element in target.elements do
-				if element.kind == "Starred" then fail(element, "starred assignment is not supported") return end
+			local temps, elements, starred = {}, {}, nil
+			for i, element in target.elements do
+				if element.kind == "Starred" then
+					if starred then fail(element, "only one starred name is allowed") return end
+					starred, element = i, element.value
+				end
+				elements[i] = element
 				table.insert(temps, if element.kind == "Name" and declare then ident(element.id) else fresh("t"))
 			end
-			table.insert(out, "local " .. table.concat(temps, ", ") .. " = " .. call("__pyunpack", value, tostring(#temps)))
-			for i, element in target.elements do
+			local unpacked = if starred
+				then use("__pyX") .. ".unpackStarred(" .. value .. ", " .. (starred - 1) .. ", " .. (#temps - starred) .. ")"
+				else call("__pyunpack", value, tostring(#temps))
+			table.insert(out, "local " .. table.concat(temps, ", ") .. " = " .. unpacked)
+			for i, element in elements do
 				if not (element.kind == "Name" and declare) then assignTarget(element, temps[i], out, false) end
 			end
 		else
@@ -621,24 +609,33 @@ return function(module, analysis, libraries, root)
 	end
 
 	local function comprehension(node, consumed)
-		if node.kind == "GeneratorExp" and not consumed then
-			return fail(node, "lazy generator expressions are only supported directly inside sum, min, max, list, tuple or set")
-		end
+		local lazy = node.kind == "GeneratorExp" and not consumed
 		if node.isAsync then return fail(node, "async comprehensions are not supported") end
+		for _, clause in node.more or {} do
+			if clause.isAsync then return fail(node, "async comprehensions are not supported") end
+		end
 		local iter = expr(node.iter)
 		local outerRenames = renames
 		renames = scoped(node)
-		local out, names = {}, {}
+		-- The first clause is `for targets in iter if tests`; each later one is nested inside it, and its
+		-- iterable is evaluated inside the comprehension.
+		local clauses = { { targets = node.targets, filters = node.filters, source = iter } }
+		for _, clause in node.more or {} do
+			table.insert(clauses, { targets = clause.targets, filters = clause.filters, source = expr(clause.iter) })
+		end
+		local out, names, seen = {}, {}, {}
 		local function collect(target)
-			if target.kind == "Name" then table.insert(names, ident(target.id))
+			if target.kind == "Name" then
+				local id = ident(target.id)
+				if not seen[id] then
+					seen[id] = true
+					table.insert(names, id)
+				end
 			else AST.children(target, collect) end
 		end
-		for _, target in node.targets do collect(target) end
-		local assign = {}
-		if #node.targets == 1 then assignTarget(node.targets[1], "__pyv", assign, false)
-		else assignTarget({ kind = "Tuple", elements = node.targets }, "__pyv", assign, false) end
-		local filters = {}
-		for _, filter in node.filters do table.insert(filters, test(filter)) end
+		for _, clause in clauses do
+			for _, target in clause.targets do collect(target) end
+		end
 		local append, start, finish
 		if node.kind == "DictComp" then
 			append = use("__pyrt") .. ".dictSet(__pyout, " .. expr(node.key) .. ", (" .. expr(node.value) .. "))"
@@ -646,14 +643,36 @@ return function(module, analysis, libraries, root)
 		elseif node.kind == "SetComp" then
 			append = use("__pyrt") .. ".setAdd(__pyout, (" .. expr(node.element) .. "))"
 			start, finish = "local __pyout = " .. use("__pyrt") .. ".newSet(false)", "return __pyout"
+		elseif lazy then
+			append = use("__pyX") .. ".yield(" .. expr(node.element) .. ")"
 		else
 			append = "__pyn += 1\n__pyout[__pyn] = " .. expr(node.element)
-			start, finish = "local __pyout, __pyn = {}, 0", "__pyout.n = __pyn\n\treturn " .. use("__pyrt") .. ".newList(__pyout)"
+			start, finish = "local __pyout, __pyn = {}, 0", "__pyout.n = __pyn\nreturn " .. use("__pyrt") .. ".newList(__pyout)"
 		end
-		if #filters > 0 then append = "if (" .. table.concat(filters, ") and (") .. ") then\n" .. append .. "\nend" end
-		table.insert(out, "(function()\n\t" .. start .. "\n\tlocal " .. table.concat(names, ", "))
-		table.insert(out, "\n\tfor _, __pyv in " .. use("__pyrt") .. ".iter(" .. iter .. ") do\n\t\t" .. table.concat(assign, "\n\t\t"))
-		table.insert(out, "\n\t\t" .. (append:gsub("\n", "\n\t\t")) .. "\n\tend\n\t" .. finish .. "\nend)()")
+		local function tab(text)
+			return (string.gsub(text, "[^\n]+", "\t%0"))
+		end
+		-- The loops, built from the innermost clause outwards.
+		local loops = append
+		for i = #clauses, 1, -1 do
+			local clause = clauses[i]
+			local assign = {}
+			if #clause.targets == 1 then assignTarget(clause.targets[1], "__pyv", assign, false)
+			else assignTarget({ kind = "Tuple", elements = clause.targets }, "__pyv", assign, false) end
+			local tests = {}
+			for _, filter in clause.filters do table.insert(tests, test(filter)) end
+			local body = loops
+			if #tests > 0 then body = "if (" .. table.concat(tests, ") and (") .. ") then\n" .. tab(body) .. "\nend" end
+			local source = if i == 1 and lazy then "__pysource" else clause.source
+			loops = "for _, __pyv in " .. use("__pyrt") .. ".iter(" .. source .. ") do\n" .. tab(table.concat(assign, "\n") .. "\n" .. body) .. "\nend"
+		end
+		local declare = "local " .. table.concat(names, ", ")
+		if lazy then
+			-- Like Python, the first iterable is evaluated now and the rest on demand.
+			renames = outerRenames
+			return "(function(__pysource)\n\treturn " .. use("__pyX") .. ".generator(function()\n" .. tab(tab(declare .. "\n" .. loops)) .. "\n\tend)\nend)(" .. iter .. ")"
+		end
+		table.insert(out, "(function()\n" .. tab(start .. "\n" .. declare .. "\n" .. loops .. "\n" .. finish) .. "\nend)()")
 		renames = outerRenames
 		return table.concat(out)
 	end
@@ -744,7 +763,7 @@ return function(module, analysis, libraries, root)
 			local parts = {}
 			for _, part in node.parts do
 				if part.kind == "text" then table.insert(parts, quote(part.value))
-				elseif part.repr then table.insert(parts, use("__pyB") .. ".repr(" .. expr(part.expression) .. ")")
+				elseif part.repr then table.insert(parts, (if part.spec and part.spec ~= "" then use("__pyrt") .. ".format(" .. use("__pyX") .. ".repr(" .. expr(part.expression) .. "), " .. quote(part.spec) .. ")" else use("__pyX") .. ".repr(" .. expr(part.expression) .. ")"))
 				elseif part.spec and part.spec ~= "" then
 					table.insert(parts, use("__pyrt") .. ".format(" .. expr(part.expression) .. ", " .. quote(part.spec) .. ")")
 				else table.insert(parts, use("__pyB") .. ".str(" .. expr(part.expression) .. ")") end
@@ -753,7 +772,7 @@ return function(module, analysis, libraries, root)
 		elseif kind == "BinOp" then
 			local a, b = expr(node.left), expr(node.right)
 			if BINARY[node.op] then return call("__pybinary", quote(node.op), a, b)
-			elseif BITWISE[node.op] then return use("__pyNumbers") .. ".bitwise(" .. quote(node.op) .. ", " .. a .. ", " .. b .. ")" end
+			elseif BITWISE[node.op] then return use("__pyX") .. ".bitwise(" .. quote(node.op) .. ", " .. a .. ", " .. b .. ")" end
 			return fail(node, "the " .. node.op .. " operator is not supported")
 		elseif kind == "BoolOp" then
 			if isBool(node) then return "(" .. expr(node.left) .. " " .. node.op .. " " .. expr(node.right) .. ")" end
@@ -777,11 +796,16 @@ return function(module, analysis, libraries, root)
 			if defined.__pos__ then return use("__pyX") .. ".positive(" .. expr(node.operand) .. ")" end
 			return expr(node.operand)
 		elseif kind == "Invert" then
-			return call("__pybinary", '"-"', use("__pyNumbers") .. ".negate(" .. expr(node.operand) .. ")", "1")
+			return use("__pyX") .. ".invert(" .. expr(node.operand) .. ")"
 		elseif kind == "Call" then return callExpr(node)
 		elseif kind == "Attribute" then
 			if node.name == "__name__" then return use("__pyX") .. ".nameOf(" .. expr(node.object) .. ")" end
+			local owner = node.object
+			if owner.kind == "Name" and analysis.kind[owner] == "builtin" and (owner.id == "str" or owner.id == "list" or owner.id == "dict" or owner.id == "set") and node.name ~= "fromkeys" then
+				return use("__pyX") .. ".unbound(" .. quote(node.name) .. ")"
+			end
 			local object = expr(node.object)
+			if usesForeign or VALUE_METHODS[node.name] then return use("__pyX") .. ".attr(" .. object .. ", " .. quote(node.name) .. ")" end
 			if node.object.kind ~= "Name" and node.object.kind ~= "Attribute" then object = "(" .. object .. ")" end
 			return field(object, node.name)
 		elseif kind == "Index" then return call("__pyget", expr(node.object), expr(node.index))
@@ -1131,8 +1155,8 @@ return function(module, analysis, libraries, root)
 			local target, value = node.target, expr(node.value)
 			local function combine(current)
 				if node.op == "+" then return call("__pyiadd", current, value)
-				elseif BINARY[node.op] then return call("__pybinary", quote(node.op), current, value)
-				elseif BITWISE[node.op] then return use("__pyNumbers") .. ".bitwise(" .. quote(node.op) .. ", " .. current .. ", " .. value .. ")" end
+				elseif BINARY[node.op] then return call("__pybinary", quote(node.op), current, value, "true")
+				elseif BITWISE[node.op] then return use("__pyX") .. ".bitwise(" .. quote(node.op) .. ", " .. current .. ", " .. value .. ", true)" end
 				return fail(node, "the " .. node.op .. "= operator is not supported")
 			end
 			if target.kind == "Name" then
@@ -1171,13 +1195,16 @@ return function(module, analysis, libraries, root)
 		elseif kind == "Del" then
 			for _, target in node.targets do
 				if target.kind == "Index" then table.insert(out, call("__pydelete", expr(target.object), expr(target.index)))
-				else fail(target, "del is only supported for list items and dict keys") end
+				elseif target.kind == "Slice" then table.insert(out, sliceStore(target, "nil", true))
+				else fail(target, "del is only supported for list items, slices and dict keys") end
 			end
 		elseif kind == "Import" then
 			for _, item in node.names do
 				local id = item.alias or item.module
 				if not libraries[item.module] then fail(node, "No module named '" .. item.module .. "'")
-				elseif not STANDALONE[item.module] then fail(node, "module '" .. item.module .. "' only works inside the Interpreter, so it cannot be required from generated Luau")
+				elseif not STANDALONE[item.module] then
+					local declared = not table.find(analysis.currentScope.hoisted, id)
+					table.insert(out, (if declared then "local " else "") .. ident(id) .. " = " .. use("__pyX") .. ".module(" .. quote(item.module) .. ")")
 				else
 					local required = "require(" .. use("__pyroot") .. ".TranslationModule.PythonLibraries." .. item.module .. ")"
 					local scope = analysis.currentScope
@@ -1187,9 +1214,12 @@ return function(module, analysis, libraries, root)
 			end
 		elseif kind == "ImportFrom" then
 			if not libraries[node.module] then fail(node, "No module named '" .. node.module .. "'") return end
-			if not STANDALONE[node.module] then fail(node, "module '" .. node.module .. "' only works inside the Interpreter, so it cannot be required from generated Luau") return end
 			for _, item in node.names do
 				if item.name == "*" then fail(node, "'from x import *' is not supported")
+				elseif not STANDALONE[node.module] then
+					local id = item.alias or item.name
+					local declared = not table.find(analysis.currentScope.hoisted, id)
+					table.insert(out, (if declared then "local " else "") .. ident(id) .. " = " .. use("__pyX") .. ".from(" .. quote(node.module) .. ", " .. quote(item.name) .. ")")
 				else
 					local id = item.alias or item.name
 					local required = "require(" .. use("__pyroot") .. ".TranslationModule.PythonLibraries." .. node.module .. ")"
