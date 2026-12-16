@@ -752,6 +752,22 @@ local function newState(options)
 		return bound
 	end
 
+	-- Luau functions that behave like Python functions and bind to the instance they are looked up on
+	-- (functools.cache / lru_cache wrappers). The library registers them in py.bindable.
+	function model.bindable(f)
+		return type(f) == "function" and py.bindable ~= nil and py.bindable[f] == true
+	end
+
+	-- Descriptors written in Luau (functools.partialmethod, cached_property, singledispatchmethod) are plain
+	-- tables with a __get__ function. Returns that function, or nil for anything else.
+	function model.luaDescriptor(value)
+		if type(value) == "table" and getmetatable(value) == nil then
+			local get = rawget(value, "__get__")
+			if type(get) == "function" then return get end
+		end
+		return nil
+	end
+
 	-- int methods; floats only have is_integer().
 	local function numberMethod(object, name)
 		local float = Numbers.isFloat(object)
@@ -826,8 +842,15 @@ local function newState(options)
 				end
 				if f == nil then f = model.objectClass.attrs[name] end
 				if f == nil then fail("AttributeError: 'super' object has no attribute '" .. name .. "'") end
-				if model.hasMethod(f, "__get__") then return (select(2, invokeSpecial(f, "__get__", object.target, base))) end
-				if info[f] and name ~= "__new__" then value = bind(f, object.target) else value = f end
+				-- As in Python: __get__(None, cls) when super() was given a class (a classmethod's cls),
+				-- otherwise __get__(instance, type(instance)).
+				local receiver = object.target
+				local owner = if type(receiver) == "table" and rawget(receiver, "__isclass") then receiver else classOf(receiver)
+				local instance = if owner == receiver then nil else receiver
+				if model.hasMethod(f, "__get__") then return (select(2, invokeSpecial(f, "__get__", instance, owner))) end
+				local luaGet = model.luaDescriptor(f)
+				if luaGet then return luaGet(f, instance, owner, name) end
+				if (info[f] or model.bindable(f)) and name ~= "__new__" then value = bind(f, object.target) else value = f end
 			elseif py.subtypes[object] and py.subtypes[object].get(object, name) ~= nil then
 				value = py.subtypes[object].get(object, name)
 			elseif meta and meta.__pyclass then -- instance
@@ -865,6 +888,8 @@ local function newState(options)
 				value = object.attrs[name]
 				if rawget(object, "__isclass") then
 					if value == nil then value = model.objectClass.attrs[name] end
+					local luaGet = model.luaDescriptor(value)
+					if luaGet then return luaGet(value, nil, object, name) end
 					if model.hasMethod(value, "__get__") then
 						local _, result = invokeSpecial(value, "__get__", nil, object)
 						return result
@@ -1538,7 +1563,9 @@ local function newState(options)
 			local _, result = invokeSpecial(attr, "__get__", object, class)
 			return py.store(result)
 		end
-		if attr ~= nil and info[attr] and name ~= "__new__" then return bind(attr, object) end
+		local luaGet = model.luaDescriptor(attr)
+		if luaGet then return py.store(luaGet(attr, object, class, name)) end
+		if attr ~= nil and (info[attr] or model.bindable(attr)) and name ~= "__new__" then return bind(attr, object) end
 		return attr
 	end
 
@@ -1940,6 +1967,7 @@ local function newState(options)
 		end
 		if globals[name] ~= nil then return globals[name] end
 		if name == "property" then return model.loadProperty() end
+		if name == "classmethod" or name == "staticmethod" then return model.loadMethodWrappers(name) end
 		fail("NameError: name '" .. name .. "' is not defined")
 		return nil
 	end
@@ -3409,6 +3437,38 @@ class property:
         return self._copy(self.fget, self.fset, fdel)
 ]=]
 
+	-- classmethod and staticmethod are descriptors written in Python, like property. A classmethod's
+	-- __get__ binds the function to the class it was reached through, so Class.f() and instance.f()
+	-- both pass the class as cls; a staticmethod hands the function back untouched.
+	model.METHOD_PRELUDE = [=[
+class staticmethod:
+    def __init__(self, f):
+        self.__func__ = f
+    def __get__(self, obj, owner=None):
+        return self.__func__
+    def __call__(self, *args, **kwargs):
+        return self.__func__(*args, **kwargs)
+
+class classmethod:
+    def __init__(self, f):
+        self.__func__ = f
+    def __get__(self, obj, owner=None):
+        if owner is None:
+            owner = type(obj)
+        return _bind(self.__func__, owner)
+]=]
+
+	function model.loadMethodWrappers(name)
+		local scope = {
+			vars = { _bind = function(f, owner) return bind(f, owner) end },
+			locals = {}, outer = {}, isModule = true,
+		}
+		model.runPrelude(model.METHOD_PRELUDE, scope)
+		globals.classmethod = scope.vars.classmethod
+		globals.staticmethod = scope.vars.staticmethod
+		return globals[name]
+	end
+
 	function model.loadProperty()
 		local scope = { vars = {}, locals = {}, outer = {}, isModule = true }
 		model.runPrelude(PROPERTY_PRELUDE, scope)
@@ -4092,7 +4152,13 @@ end
 -- For tools such as the editor: every name a program starts with, and the
 -- modules it may import. These are what the interpreter itself uses.
 function Interpreter.globals()
-	return newState({ output = function() end, onDone = function() end }).globals
+	local globals = newState({ output = function() end, onDone = function() end }).globals
+	-- property, classmethod and staticmethod are created the first time a program uses them;
+	-- list them anyway so the editor knows the names.
+	for _, name in { "property", "classmethod", "staticmethod" } do
+		if globals[name] == nil then globals[name] = true end
+	end
+	return globals
 end
 
 -- For the preview's generated Luau: the methods, operators and slice assignment that Run uses,
