@@ -33,13 +33,13 @@ local RawHighlighter = "https://raw.githubusercontent.com/Roomy91827/PyRunner/re
 local RawAutocomplete = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Autocomplete"
 local RawRobloxMembers = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/RobloxMembers"
 local RawRobloxApi = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/RobloxApi"
-local RawRobloxApi = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/RobloxApi"
 local RawLuauPreview = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/LuauPreview"
+local RawSearchBar = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/SearchBar"
 
 
 -- PYRUNNER
 
--- Instances: 79 | Scripts: 1 | Modules: 30 | Tags: 0
+-- Instances: 80 | Scripts: 1 | Modules: 31 | Tags: 0
 local G2L = {};
 
 -- StarterGui.PyRunner
@@ -748,6 +748,11 @@ G2L["4f"] = Instance.new("ModuleScript", G2L["1"]);
 G2L["4f"]["Name"] = [[RobloxApi]];
 
 
+-- StarterGui.PyRunner.SearchBar
+G2L["51"] = Instance.new("ModuleScript", G2L["1"]);
+G2L["51"]["Name"] = [[SearchBar]];
+
+
 -- Every downloadable ModuleScript in the generated hierarchy.
 -- Modules not listed here fall back to Roblox's native require().
 local RobloxRequire = require
@@ -791,6 +796,7 @@ local ScriptURLs = {
     [G2L["4d"]] = RawRobloxMembers,
     [G2L["4e"]] = RawLuauPreview,
     [G2L["4f"]] = RawRobloxApi,
+    [G2L["51"]] = RawSearchBar,
 }
 
 local ModuleCache = {}
