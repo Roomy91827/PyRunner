@@ -986,6 +986,19 @@ local function newState(options)
 		end
 		if info[fn] then return info[fn](args, kw) end
 		if keywordBuiltins[fn] then return keep(fn(args, kw)) end
+		local forward = next(kw) and py.keywordCalls[fn]
+		if forward then
+			local names, values = model.keywordNames(kw), {}
+			for _, name in names do values[name] = py.load(kw[name]) end
+			return forward(args, names, values, function(target, first)
+				local full = table.clone(args)
+				if first ~= nil then
+					full = { n = args.n + 1, first }
+					table.move(args, 1, args.n, 2, full)
+				end
+				return call(target, full, kw)
+			end)
+		end
 		if (fn == builtins.list or fn == builtins.tuple) and args.n == 1 then args[1] = iterable(args[1]) end -- list(obj) for classes with __iter__
 		if next(kw) then
 			local signature = signatures[fn]
@@ -1660,6 +1673,93 @@ local function newState(options)
 	end
 
 	define("hash", function(value) return model.hash(value) end)
+
+	local ids, lastId = {}, 0
+	define("id", function(...)
+		if select("#", ...) ~= 1 then fail("TypeError: id() takes exactly one argument") end
+		local value = ...
+		-- Equal numbers and strings share an id; objects get one each.
+		local key = if value == nil then "None" else model.identityNumber(value)
+		if not ids[key] then
+			lastId += 1
+			ids[key] = lastId
+		end
+		return ids[key]
+	end)
+
+	local function isType(value)
+		if type(value) == "table" then return rawget(value, "__isclass") == true end
+		if type(value) ~= "function" then return false end
+		for _, name in { "bool", "int", "float", "str", "list", "tuple", "dict", "set", "frozenset" } do
+			if value == globals[name] then return true end
+		end
+		return py.typeNames[value] ~= nil
+	end
+	local function subclass(class, target)
+		if type(target) == "table" and isTuple(target) then
+			for _, option in target do
+				if subclass(class, option) then return true end
+			end
+			return false
+		end
+		if not isType(target) then fail("TypeError: issubclass() arg 2 must be a class or a tuple of classes") end
+		if class == target or target == model.objectClass then return true end
+		if class == globals.bool and target == globals.int then return true end
+		return type(class) == "table" and table.find(class.__mro, target) ~= nil
+	end
+	define("issubclass", function(...)
+		if select("#", ...) ~= 2 then fail("TypeError: issubclass() takes exactly two arguments") end
+		local class, target = ...
+		if not isType(class) then fail("TypeError: issubclass() arg 1 must be a class") end
+		return subclass(class, target)
+	end)
+
+	define("callable", function(...)
+		if select("#", ...) ~= 1 then fail("TypeError: callable() takes exactly one argument") end
+		local value = ...
+		if type(value) == "function" then return not (iterators[value] or py.iterators[value]) end
+		if type(value) ~= "table" then return false end
+		return rawget(value, "__isclass") == true or special(value, "__call__") ~= nil
+	end)
+	local function attributeName(name)
+		if type(name) ~= "string" then fail("TypeError: attribute name must be string") end
+	end
+	-- found, value. Only AttributeError means "missing"; anything else propagates.
+	local function tryAttribute(object, name)
+		local depth, noYield, handling = S.depth, S.noYield, #S.handling
+		local ok, result = pcall(attribute, object, name)
+		if ok then return true, result end
+		S.depth, S.noYield = depth, noYield
+		for i = #S.handling, handling + 1, -1 do S.handling[i] = nil end
+		if type(result) == "table" and result.fatal then error(result, 0) end
+		if typeof(object) == "Instance" and string.find(Interpreter.message(result), "is not a valid member", 1, true) then
+			return false
+		end
+		local exc, problem = exceptionFrom(result)
+		if not matches(exc, excClasses.AttributeError) then error(problem, 0) end
+		return false
+	end
+	define("getattr", function(object, name, ...)
+		local extra = select("#", ...)
+		if extra > 1 then fail("TypeError: getattr expected at most 3 arguments") end
+		attributeName(name)
+		if extra == 0 then return attribute(object, name) end
+		local found, value = tryAttribute(object, name)
+		if found then return value end
+		return (...)
+	end)
+	define("hasattr", function(object, name)
+		attributeName(name)
+		return (tryAttribute(object, name))
+	end)
+	define("setattr", function(object, name, value)
+		attributeName(name)
+		model.setAttribute(object, name, value)
+	end)
+	define("delattr", function(object, name)
+		attributeName(name)
+		model.deleteAttribute(object, name)
+	end)
 	define("format", function(value, spec)
 		spec = spec or ""
 		if model.hasMethod(value, "__format__") then
@@ -2128,10 +2228,12 @@ local function newState(options)
 		
 		for i, p in node.params do if p.default then defaults[i] = { evaluate(p.default, scope) } end end
 		local annotations = {}
+		local firstAnnotation
 
 		for _, p in node.params do
 			if p.annotation then
 				annotations[p.id] = evaluate(p.annotation, scope)
+				if firstAnnotation == nil then firstAnnotation = annotations[p.id] end
 			end
 		end
 
@@ -2390,7 +2492,8 @@ local function newState(options)
 		fnNames[fn] = name
 
 		py.fnAttributes[fn] = {
-			__annotations__ = py.newDict(annotations)
+			__annotations__ = py.newDict(annotations),
+			__firstannotation__ = firstAnnotation,
 		}
 
 		return fn
