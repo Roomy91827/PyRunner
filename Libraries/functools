@@ -433,14 +433,9 @@ local function memoize(func, maxsize)
 		table.insert(order, key)
 	end
 
-	local wrapper
-
-	wrapper = function(...)
-		local args = table.pack(...)
-		local key = cacheKey(args, args.n)
-
+	local function fetch(key, compute)
 		if key == nil or maxsize == 0 then
-			return func(...)
+			return compute()
 		end
 
 		local box = results[key]
@@ -454,7 +449,7 @@ local function memoize(func, maxsize)
 
 		misses += 1
 
-		local result = packValue(func(...))
+		local result = packValue(compute())
 
 		if maxsize ~= nil and maxsize >= 0 then
 			if #order >= maxsize then
@@ -473,6 +468,28 @@ local function memoize(func, maxsize)
 		touch(key)
 
 		return unpackValue(result)
+	end
+
+	local wrapper = function(...)
+		local args = table.pack(...)
+
+		return fetch(cacheKey(args, args.n), function()
+			return func(table.unpack(args, 1, args.n))
+		end)
+	end
+
+	-- As in CPython, f(1), f(x=1) and f(a=1, b=2) / f(b=2, a=1) are separate entries.
+	Runtime.keywordCalls[wrapper] = function(args, names, values, invoke)
+		local key = cacheKey(args, args.n)
+
+		for _, name in names do
+			local part = cacheKeyPart(values[name], {})
+			key = if key and part then key .. ";" .. name .. "=" .. part else nil
+		end
+
+		return fetch(key, function()
+			return invoke(func)
+		end)
 	end
 
 	local metadata = getMetadata(wrapper)
@@ -505,14 +522,14 @@ local function memoize(func, maxsize)
 		return {
 			hits = hits,
 			misses = misses,
-			maxsize = maxsize,
+			maxsize = if maxsize == nil then NONE else maxsize,
 			currsize = #order,
 		}
 	end
 
 	metadata.cache_parameters = function()
 		return {
-			maxsize = maxsize,
+			maxsize = if maxsize == nil then NONE else maxsize,
 			typed = false,
 		}
 	end
@@ -534,9 +551,14 @@ end
 -- lru_cache
 ----------------------------------------------------------------
 
-Functools.lru_cache = function(maxsize)
-	if maxsize == nil then
+Functools.lru_cache = function(...)
+	local maxsize = ...
+
+	-- lru_cache() defaults to 128; lru_cache(maxsize=None) is unbounded.
+	if select("#", ...) == 0 then
 		maxsize = 128
+	elseif isNone(maxsize) then
+		maxsize = nil
 	end
 
 	if type(maxsize) == "function" then
@@ -874,6 +896,89 @@ end
 -- Registration is exposed through singledispatch_register().
 ----------------------------------------------------------------
 
+local builtins = require(script.Parent.builtins)
+
+local BUILTIN_TYPES = { "bool", "int", "float", "str", "tuple", "list", "set", "frozenset", "dict" }
+
+-- The registry key for something passed as a type, or nil if it is not one.
+local function typeKey(class)
+	for _, name in BUILTIN_TYPES do
+		-- The preview names built-in annotation types as strings.
+		if class == name then
+			return builtins[name]
+		elseif class == builtins[name] then
+			return class
+		end
+	end
+
+	if type(class) ~= "table" then
+		return nil
+	end
+
+	local info = Runtime.classInfo[class]
+	local name = if info then info.name else rawget(class, "name")
+
+	if name == "NoneType" or name == "object" then
+		return name
+	end
+
+	return class
+end
+
+local function addClass(chain, class)
+	if Runtime.classInfo[class] then
+		while class do
+			table.insert(chain, class)
+			class = Runtime.classInfo[class].base
+		end
+	else
+		for _, base in rawget(class, "__mro") or { class } do
+			table.insert(chain, base)
+		end
+	end
+end
+
+-- The types of a value, most specific first.
+local function typeChain(value)
+	local chain = {}
+
+	if value == nil or isNone(value) then
+		return { "NoneType" }
+	end
+
+	local meta = type(value) == "table" and getmetatable(value)
+
+	if meta and meta.__pyclass then
+		addClass(chain, meta.__pyclass)
+		return chain
+	end
+
+	for _, name in BUILTIN_TYPES do
+		if builtins.isinstance(value, builtins[name]) then
+			chain = { builtins[name], name }
+
+			if name == "bool" then
+				table.insert(chain, builtins.int)
+				table.insert(chain, "int")
+			end
+
+			return chain
+		end
+	end
+
+	return { getPythonType(value) }
+end
+
+local function resolve(registry, chain)
+	for _, key in chain do
+		if registry[key] then
+			return registry[key]
+		end
+	end
+
+	return registry.object
+end
+
 Functools.singledispatch = function(func)
 	checkCallable(func, "func")
 
@@ -881,27 +986,69 @@ Functools.singledispatch = function(func)
 		object = func,
 	}
 
-	local dispatcher
-
-	dispatcher = function(...)
-		local args = table.pack(...)
-
-		if args.n == 0 then
-			return func(...)
+	local function implementationFor(...)
+		if select("#", ...) == 0 then
+			return func
 		end
 
-		local typeName = getPythonType(args[1])
-		local implementation = registry[typeName] or registry.object
+		return resolve(registry, typeChain((...)))
+	end
 
-		return implementation(...)
+	local dispatcher = function(...)
+		return implementationFor(...)(...)
+	end
+
+	Runtime.keywordCalls[dispatcher] = function(args, _, _, invoke)
+		return invoke(implementationFor(table.unpack(args, 1, args.n)))
+	end
+
+	-- register(cls), register(cls, func), or @register on a function with an annotation.
+	local function register(class, implementation)
+		local key = typeKey(class)
+
+		if key then
+			if implementation ~= nil then
+				registry[key] = implementation
+				return implementation
+			end
+
+			return function(target)
+				registry[key] = target
+				return target
+			end
+		end
+
+		local attributes = type(class) == "function" and FunctionMetadata[class]
+		local annotated = attributes and typeKey(attributes.__firstannotation__)
+
+		if not annotated then
+			error("TypeError: register() needs a type or a function with a type annotation", 0)
+		end
+
+		registry[annotated] = class
+		return class
 	end
 
 	local metadata = getMetadata(dispatcher)
 
 	metadata.singledispatch = true
 	metadata.registry = registry
-	metadata.dispatch = function(typeName)
-		return registry[typeName] or registry.object
+	metadata.register = register
+	metadata.implementationFor = implementationFor
+	metadata.dispatch = function(class)
+		if type(class) == "string" then
+			return registry[class] or registry.object
+		end
+
+		local key = typeKey(class)
+
+		if type(key) == "table" then
+			local chain = {}
+			addClass(chain, key)
+			return resolve(registry, chain)
+		end
+
+		return resolve(registry, { key })
 	end
 
 	return dispatcher
@@ -958,9 +1105,11 @@ Functools.singledispatchmethod = function(func)
 	checkCallable(func, "func")
 
 	local dispatcher = Functools.singledispatch(func)
+	local metadata = FunctionMetadata[dispatcher]
 
 	local descriptor = {
 		dispatcher = dispatcher,
+		register = metadata.register,
 		__singledispatchmethod = true,
 	}
 
@@ -969,9 +1118,16 @@ Functools.singledispatchmethod = function(func)
 			return descriptor
 		end
 
-		return function(...)
-			return dispatcher(instance, ...)
+		-- Dispatch on the first argument after self.
+		local bound = function(...)
+			return metadata.implementationFor(...)(instance, ...)
 		end
+
+		Runtime.keywordCalls[bound] = function(args, _, _, invoke)
+			return invoke(metadata.implementationFor(table.unpack(args, 1, args.n)), instance)
+		end
+
+		return bound
 	end
 
 	return descriptor
