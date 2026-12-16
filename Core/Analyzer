@@ -206,6 +206,14 @@ function Analyzer.analyze(module, diagnostics)
 					bind(compScope, name.id, name)
 				end)
 			end
+			-- Later `for` clauses bind their variables in the same comprehension scope.
+			for _, clause in node.more or {} do
+				for _, target in clause.targets do
+					eachName(target, function(name)
+						bind(compScope, name.id, name)
+					end)
+				end
+			end
 
 			-- The first iterable is evaluated in the surrounding scope.
 			collect(scope, node.iter)
@@ -219,6 +227,13 @@ function Analyzer.analyze(module, diagnostics)
 			end
 			for _, filter in node.filters do
 				collect(compScope, filter)
+			end
+			-- Later iterables are evaluated inside the comprehension, so they can use earlier variables.
+			for _, clause in node.more or {} do
+				collect(compScope, clause.iter)
+				for _, filter in clause.filters do
+					collect(compScope, filter)
+				end
 			end
 			return
 		elseif kind == "Import" then
@@ -457,6 +472,13 @@ function Analyzer.analyze(module, diagnostics)
 					use(compScope, name)
 				end)
 			end
+			for _, clause in node.more or {} do
+				for _, target in clause.targets do
+					eachName(target, function(name)
+						use(compScope, name)
+					end)
+				end
+			end
 
 			if kind == "DictComp" then
 				visit(compScope, node.key)
@@ -466,6 +488,12 @@ function Analyzer.analyze(module, diagnostics)
 			end
 			for _, filter in node.filters do
 				visit(compScope, filter)
+			end
+			for _, clause in node.more or {} do
+				visit(compScope, clause.iter)
+				for _, filter in clause.filters do
+					visit(compScope, filter)
+				end
 			end
 		elseif kind == "For" then
 			visit(scope, node.iter)
