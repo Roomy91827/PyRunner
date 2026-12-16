@@ -4,6 +4,7 @@
 local Autocomplete = require(script.Parent:WaitForChild("Autocomplete"))
 local Folding = require(script.Parent:WaitForChild("Folding"))
 local Highlighter = require(script.Parent:WaitForChild("Highlighter"))
+local SearchBar = require(script.Parent:WaitForChild("SearchBar"))
 
 local CodeEditor = {}
 
@@ -649,6 +650,7 @@ function CodeEditor.new(Frame, Gui, Code)
 
 	function Editor:Destroy()
 		task.cancel(Blink)
+		Editor.Search:Destroy()
 		Complete.destroy()
 		Generation += 1
 		Measure:Destroy()
@@ -659,6 +661,9 @@ function CodeEditor.new(Frame, Gui, Code)
 	Input.Text = Code
 	refresh()
 	Complete = Autocomplete.attach(Frame, Input, Caret)
+
+	-- Find bar (Ctrl+F). Every tab's editor has its own.
+	Editor.Search = SearchBar.attach(Frame, Input, textWidth)
 
 	return Editor
 end
