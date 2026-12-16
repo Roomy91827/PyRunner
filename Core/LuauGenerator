@@ -77,6 +77,10 @@ local function __pyiadd(a, b)
 end]])
 helper("__pyeq", { "__pyNumbers", "__pyrt" }, [[
 local function __pyeq(a, b)
+	local first = type(a) == "table" and getmetatable(a)
+	if first and first.__pyeq then return first.__pyeq(a, b) end
+	local second = type(b) == "table" and getmetatable(b)
+	if second and second.__pyeq then return second.__pyeq(b, a) end
 	if a == b then return true end
 	if __pyNumbers.isNumeric(a) and __pyNumbers.isNumeric(b) then return __pyNumbers.compare(a, b) == 0 end
 	if type(a) ~= "table" or type(b) ~= "table" then return false end
@@ -105,6 +109,7 @@ helper("__pyin", { "__pyrt" }, [[
 local function __pyin(item, container)
 	if type(container) == "table" then
 		local meta = getmetatable(container)
+		if meta and meta.__pycontains then return meta.__pycontains(container, item) end
 		if meta == __pyrt.SetMeta then return __pyrt.setHas(container, item) end
 		if meta == __pyrt.ViewMeta then return table.find(__pyrt.viewItems(container), __pyrt.store(item)) ~= nil end
 	end
@@ -112,12 +117,16 @@ local function __pyin(item, container)
 end]])
 helper("__pyget", { "__pyrt", "__pyplain", "__pyX" }, [[
 local function __pyget(object, key)
+	local meta = type(object) == "table" and getmetatable(object)
+	if meta and meta.__pygetitem then return meta.__pygetitem(object, __pyplain(key)) end
 	if __pyX.isSlice(key) then return __pyrt.slice(object, __pyplain(key.start), __pyplain(key.stop), __pyplain(key.step)) end
 	if __pyrt.isDict(object) and __pyrt.dictGet(object, key) == nil then error("KeyError: " .. tostring(key), 0) end
 	return __pyrt.get(object, __pyplain(key))
 end]])
 helper("__pyindexset", { "__pyrt", "__pyplain" }, [[
 local function __pyindexset(object, key, value)
+	local meta = type(object) == "table" and getmetatable(object)
+	if meta and meta.__pysetitem then return meta.__pysetitem(object, __pyplain(key), value) end
 	if not __pyrt.isDict(object) then key = __pyplain(key) end
 	__pyrt.set(object, key, value)
 end]])
@@ -175,7 +184,7 @@ for _, extreme in { { "__pymin", "__pylt(value, best)" }, { "__pymax", "__pylt(b
 	return best
 end]])
 end
-helper("__pycall", { "__pyrt", "__pyplain", "__pyplainall", "__pylt", "__pyeq" }, [[
+helper("__pycall", { "__pyrt", "__pyplain", "__pyplainall", "__pylt", "__pyeq", "__pyX" }, [[
 local __pystrings = require(__pyroot.TranslationModule.PythonLibraries.string)
 local __pylistmethods = getmetatable(__pyrt.newList({})).__index
 local function __pycall(object, name, ...)
@@ -190,16 +199,7 @@ local function __pycall(object, name, ...)
 			return table.concat(parts, object)
 		end
 		if name == "split" then
-			if select("#", ...) > 1 then error("TypeError: split() maxsplit is not supported", 0) end
-			local sep = ...
-			if sep == "" then error("ValueError: empty separator", 0) end
-			local parts = {}
-			if sep == nil then
-				for word in string.gmatch(object, "%S+") do table.insert(parts, word) end
-			else
-				parts = string.split(object, sep)
-			end
-			return __pyrt.newList(parts)
+			return __pyX.split(object, ...)
 		end
 		local f = rawget(__pystrings, name) or (name == "upper" and string.upper) or (name == "lower" and string.lower) or missing()
 		return f(object, __pyplainall(...))
@@ -283,7 +283,15 @@ return function(module, analysis, libraries, root)
 	local tries = {} -- enclosing try / with blocks, whose bodies are pcall'd functions
 	local handled = {} -- names of the exceptions being handled, for a bare `raise`
 	local usesEnd = false -- print(end=) needs the buffered print everywhere
+	-- Keyword calls to anything but these built-ins need functions that know their parameter names.
+	local usesKeywords = false
+	local STATIC = { enumerate = { "iterable", "start" }, sum = { "iterable", "start" }, round = { "number", "ndigits" }, int = { "x", "base" } }
+	local OPTIONS = { sorted = set("key reverse"), min = set("key default"), max = set("key default"), zip = set("strict") }
 	local function findEnd(node)
+		if node.kind == "Call" and (#(node.keywords or {}) > 0 or #(node.doubleStarred or {}) > 0) then
+			local id = node.func.kind == "Name" and node.func.id
+			if not (id == "print" or STATIC[id] or OPTIONS[id]) then usesKeywords = true end
+		end
 		if node.kind == "Call" and node.func.kind == "Name" and node.func.id == "print" then
 			for _, keyword in node.keywords or {} do
 				if keyword.name == "end" then usesEnd = true end
@@ -413,11 +421,31 @@ return function(module, analysis, libraries, root)
 		return node.kind == "Name" and node.id == id and analysis.kind[node] ~= "local"
 	end
 
+	-- Positional arguments, including any *unpacking.
+	local function arguments(nodes)
+		local starred = false
+		for _, node in nodes do
+			if node.kind == "Starred" then starred = true end
+		end
+		if not starred then return list(nodes) end
+		local out = {}
+		for _, node in nodes do
+			if node.kind == "Starred" then table.insert(out, "true, (" .. expr(node.value) .. ")")
+			else table.insert(out, "false, (" .. expr(node) .. ")") end
+		end
+		return use("__pyX") .. ".values(" .. table.concat(out, ", ") .. ")"
+	end
+
 	local function callExpr(node)
 		local func = node.func
-		if #(node.doubleStarred or {}) > 0 then return fail(node, "** arguments are not supported") end
+		local doubled = node.doubleStarred or {}
 		local keywords = node.keywords or {}
+		local starred = false
+		for _, argument in node.args do
+			if argument.kind == "Starred" then starred = true end
+		end
 		if isGlobal(func, "print") then
+			if #doubled > 0 then return fail(node, "print(**) is not supported") end
 			local sep, ending = '" "', "nil"
 			for _, keyword in keywords do
 				if keyword.name == "sep" then sep = expr(keyword.value)
@@ -425,15 +453,27 @@ return function(module, analysis, libraries, root)
 				elseif keyword.name ~= "flush" then fail(node, "print(" .. keyword.name .. "=) is not supported") end
 			end
 			if usesEnd then
-				return use("__pyX") .. ".print(" .. sep .. ", " .. ending .. (if #node.args > 0 then ", " .. list(node.args) else "") .. ")"
+				return use("__pyX") .. ".print(" .. sep .. ", " .. ending .. (if #node.args > 0 then ", " .. arguments(node.args) else "") .. ")"
 			end
-			return call("__pyprint", sep, if #node.args > 0 then list(node.args) else nil)
+			return call("__pyprint", sep, if #node.args > 0 then arguments(node.args) else nil)
 		end
 		-- sorted, min, max and zip take their keyword arguments as an options table.
 		local builtinName = if func.kind == "Name" and analysis.kind[func] ~= "local" then func.id else nil
-		if #keywords > 0 then
-			local allowed = ({ sorted = set("key reverse"), min = set("key default"), max = set("key default"), zip = set("strict") })[builtinName or ""]
-			if not allowed then return fail(node, "keyword arguments are not supported") end
+		local simple = #doubled == 0 and not starred
+		if #keywords > 0 and simple and STATIC[builtinName] then
+			local names, slots, count = STATIC[builtinName], {}, #node.args
+			for i, argument in node.args do slots[i] = expr(argument) end
+			for _, keyword in keywords do
+				local at = table.find(names, keyword.name)
+				if not at or slots[at] then return fail(node, builtinName .. "(" .. keyword.name .. "=) is not supported") end
+				slots[at] = expr(keyword.value)
+				count = math.max(count, at)
+			end
+			for i = 1, count do slots[i] = slots[i] or "nil" end
+			return name(func) .. "(" .. table.concat(slots, ", ") .. ")"
+		end
+		if #keywords > 0 and simple and OPTIONS[builtinName] then
+			local allowed = OPTIONS[builtinName]
 			local options = {}
 			for _, keyword in keywords do
 				if not allowed[keyword.name] then return fail(node, builtinName .. "(" .. keyword.name .. "=) is not supported") end
@@ -447,6 +487,24 @@ return function(module, analysis, libraries, root)
 				return use("__pyX") .. ".sorted(" .. positional .. ", " .. packed .. ")"
 			end
 			return use("__pyX") .. "." .. builtinName .. "With(" .. packed .. (if positional ~= "" then ", " .. positional else "") .. ")"
+		end
+		if #keywords > 0 or #doubled > 0 then
+			local pairsText = {}
+			for _, keyword in keywords do table.insert(pairsText, quote(keyword.name) .. ", (" .. expr(keyword.value) .. ")") end
+			for _, mapping in doubled do table.insert(pairsText, "false, (" .. expr(mapping) .. ")") end
+			local kw = use("__pyX") .. ".kw(" .. table.concat(pairsText, ", ") .. ")"
+			local positional = if #node.args > 0 then ", " .. arguments(node.args) else ""
+			if func.kind == "Attribute" then
+				local object = func.object
+				if object.kind == "Call" and isGlobal(object.func, "super") then
+					local owner = classes[#classes]
+					if not owner or not owner.self or #object.args > 0 then return fail(node, "this form of super() is not supported") end
+					local method = use("__pyX") .. ".super(" .. owner.name .. ", " .. owner.self .. ", " .. quote(func.name) .. ")"
+					return use("__pyX") .. ".callEx(" .. method .. ", " .. kw .. positional .. ")"
+				end
+				return use("__pyX") .. ".method(" .. use("__pycall") .. ", " .. expr(object) .. ", " .. quote(func.name) .. ", " .. kw .. positional .. ")"
+			end
+			return use("__pyX") .. ".callEx(" .. expr(func) .. ", " .. kw .. positional .. ")"
 		end
 		-- eval and exec see the variables of the module and of the current function.
 		if builtinName == "eval" or builtinName == "exec" then
@@ -463,12 +521,12 @@ return function(module, analysis, libraries, root)
 			if object.kind == "Call" and isGlobal(object.func, "super") then
 				local owner = classes[#classes]
 				if not owner or not owner.self or #object.args > 0 then return fail(node, "this form of super() is not supported") end
-				return use("__pyX") .. ".super(" .. owner.name .. ", " .. owner.self .. ", " .. quote(func.name) .. ")(" .. list(node.args) .. ")"
+				return use("__pyX") .. ".super(" .. owner.name .. ", " .. owner.self .. ", " .. quote(func.name) .. ")(" .. arguments(node.args) .. ")"
 			end
 			if func.name == "join" and #node.args == 1 and node.args[1].kind == "GeneratorExp" then
 				return call("__pycall", expr(object), quote(func.name), expr(node.args[1], true))
 			end
-			return call("__pycall", expr(object), quote(func.name), if #node.args > 0 then list(node.args) else nil)
+			return call("__pycall", expr(object), quote(func.name), if #node.args > 0 then arguments(node.args) else nil)
 		end
 		-- A generator passed straight to a consumer can be built eagerly with the same result.
 		if func.kind == "Name" and #node.args == 1 and node.args[1].kind == "GeneratorExp"
@@ -480,7 +538,7 @@ return function(module, analysis, libraries, root)
 		local callee = expr(func)
 		if func.kind ~= "Name" then callee = "(" .. callee .. ")" end
 		if string.sub(callee, 1, 9) == "function(" then callee = "(" .. callee .. ")" end
-		local args = list(node.args)
+		local args = arguments(node.args)
 		if func.kind == "Name" and analysis.kind[func] == "global" and not EXTRA_BUILTINS[func.id] and not EXCEPTIONS[func.id] and args ~= "" and func.id ~= "set" and func.id ~= "frozenset" then
 			args = call("__pyplainall", args)
 		end
@@ -526,6 +584,17 @@ return function(module, analysis, libraries, root)
 		return found
 	end
 
+	-- True when a function body yields; a nested function's yield belongs to that function.
+	local function yields(nodes)
+		local found = false
+		local function walk(node)
+			if node.kind == "Yield" or node.kind == "YieldFrom" then found = true end
+			if node.kind ~= "FunctionDef" and node.kind ~= "Lambda" and node.kind ~= "ClassDef" then AST.children(node, walk) end
+		end
+		for _, node in nodes do walk(node) end
+		return found
+	end
+
 	local function comprehension(node, consumed)
 		if node.kind == "GeneratorExp" and not consumed then
 			return fail(node, "lazy generator expressions are only supported directly inside sum, min, max, list, tuple or set")
@@ -545,11 +614,21 @@ return function(module, analysis, libraries, root)
 		else assignTarget({ kind = "Tuple", elements = node.targets }, "__pyv", assign, false) end
 		local filters = {}
 		for _, filter in node.filters do table.insert(filters, test(filter)) end
-		local append = "__pyn += 1\n__pyout[__pyn] = " .. expr(node.element)
+		local append, start, finish
+		if node.kind == "DictComp" then
+			append = use("__pyrt") .. ".dictSet(__pyout, " .. expr(node.key) .. ", (" .. expr(node.value) .. "))"
+			start, finish = "local __pyout = " .. use("__pyrt") .. ".newDict({})", "return __pyout"
+		elseif node.kind == "SetComp" then
+			append = use("__pyrt") .. ".setAdd(__pyout, (" .. expr(node.element) .. "))"
+			start, finish = "local __pyout = " .. use("__pyrt") .. ".newSet(false)", "return __pyout"
+		else
+			append = "__pyn += 1\n__pyout[__pyn] = " .. expr(node.element)
+			start, finish = "local __pyout, __pyn = {}, 0", "__pyout.n = __pyn\n\treturn " .. use("__pyrt") .. ".newList(__pyout)"
+		end
 		if #filters > 0 then append = "if (" .. table.concat(filters, ") and (") .. ") then\n" .. append .. "\nend" end
-		table.insert(out, "(function()\n\tlocal __pyout, __pyn = {}, 0\n\tlocal " .. table.concat(names, ", "))
+		table.insert(out, "(function()\n\t" .. start .. "\n\tlocal " .. table.concat(names, ", "))
 		table.insert(out, "\n\tfor _, __pyv in " .. use("__pyrt") .. ".iter(" .. iter .. ") do\n\t\t" .. table.concat(assign, "\n\t\t"))
-		table.insert(out, "\n\t\t" .. (append:gsub("\n", "\n\t\t")) .. "\n\tend\n\t__pyout.n = __pyn\n\treturn " .. use("__pyrt") .. ".newList(__pyout)\nend)()")
+		table.insert(out, "\n\t\t" .. (append:gsub("\n", "\n\t\t")) .. "\n\tend\n\t" .. finish .. "\nend)()")
 		renames = outerRenames
 		return table.concat(out)
 	end
@@ -557,10 +636,10 @@ return function(module, analysis, libraries, root)
 	-- Returns "(params)" and the lines that must run first inside the body.
 	local function signature(node, label)
 		local before, inside, names = {}, {}, {}
-		if node.kwarg then fail(node, "**kwargs is not supported") end
 		local defaults, least = {}, 0
+		local keywordOnly = false
 		for i, param in node.params do
-			if param.keywordOnly then fail(param, "keyword-only parameters are not supported") end
+			if param.keywordOnly then keywordOnly = true end
 			if param.default then
 				local temp = fresh("d")
 				table.insert(before, "local " .. temp .. " = " .. expr(param.default))
@@ -573,7 +652,25 @@ return function(module, analysis, libraries, root)
 		renames = scoped(node)
 		for _, param in node.params do table.insert(names, ident(param.id)) end
 		local rest = node.vararg and ident(node.vararg.id)
+		local extra = node.kwarg and ident(node.kwarg.id)
 		renames = outer
+		if node.kwarg or keywordOnly or (usesKeywords and (#node.params > 0 or node.vararg)) then
+			local quoted, optional, values, positional = {}, {}, {}, 0
+			for i, param in node.params do
+				quoted[i] = quote(param.id)
+				if not param.keywordOnly then positional = i end
+				if defaults[i] then
+					table.insert(optional, "[" .. i .. "] = true")
+					table.insert(values, "[" .. i .. "] = " .. defaults[i])
+				end
+			end
+			if rest then table.insert(names, rest) end
+			if extra then table.insert(names, extra) end
+			local spec = "{ name = " .. quote(label) .. ", params = { " .. table.concat(quoted, ", ") .. " }, positional = " .. positional
+				.. ", optional = { " .. table.concat(optional, ", ") .. " }, defaults = { " .. table.concat(values, ", ") .. " }"
+				.. (if rest then ", vararg = true" else "") .. (if extra then ", kwarg = true" else "") .. " }"
+			return "(" .. table.concat(names, ", ") .. ")", before, inside, use("__pyX") .. ".def(" .. spec .. ", "
+		end
 		if not node.vararg and next(defaults) == nil then return "(" .. table.concat(names, ", ") .. ")", before, inside end
 		use("__pypack")
 		table.insert(inside, call("__pyarity", quote(label), tostring(least), if node.vararg then "nil" else tostring(#names), '__pyselect("#", ...)'))
@@ -604,6 +701,7 @@ return function(module, analysis, libraries, root)
 		table.clear(tries)
 		table.clear(handled)
 		local body = block(node.body)
+		if yields(node.body) then body = "return " .. use("__pyX") .. ".generator(function()\n" .. indent(body) .. "end)\n" end
 		loops, inFunction = outerLoops, outer
 		table.move(outerTries, 1, #outerTries, 1, tries)
 		table.move(outerHandled, 1, #outerHandled, 1, handled)
@@ -682,18 +780,22 @@ return function(module, analysis, libraries, root)
 			local target = ident(node.target.id)
 			return "(function() " .. target .. " = " .. expr(node.value) .. " return " .. target .. " end)()"
 		elseif kind == "Lambda" then
-			local params, before, inside = signature(node, "lambda")
+			local params, before, inside, define = signature(node, "<lambda>")
 			local outer, outerRenames = inFunction, renames
 			inFunction, renames = true, scoped(node)
 			local body = "return " .. expr(node.body)
 			inFunction, renames = outer, outerRenames
 			table.insert(inside, body)
 			local made = "function" .. params .. " " .. table.concat(inside, " ") .. " end"
+			if define then made = define .. made .. ")" end
 			if #before == 0 then return made end
 			return "(function() " .. table.concat(before, " ") .. " return " .. made .. " end)()"
-		elseif kind == "ListComp" or kind == "GeneratorExp" then return comprehension(node, consumed)
-		elseif kind == "SetComp" or kind == "DictComp" then
-			return fail(node, "set and dict comprehensions are not supported: the Analyzer does not scope them yet")
+		elseif kind == "ListComp" or kind == "GeneratorExp" or kind == "SetComp" or kind == "DictComp" then return comprehension(node, consumed)
+		elseif kind == "Yield" then
+			if not inFunction then return fail(node, "'yield' outside function") end
+			return use("__pyX") .. ".yield(" .. (if node.value then expr(node.value) else "nil") .. ")"
+		elseif kind == "YieldFrom" then
+			return fail(node, "the value of 'yield from' is not supported")
 		end
 		return fail(node, kind .. " is not supported by the Luau preview")
 	end
@@ -707,10 +809,16 @@ return function(module, analysis, libraries, root)
 			table.insert(out, "local " .. temp .. " = " .. expr(decorator))
 			table.insert(decorators, temp)
 		end
-		local params, before, inside = signature(node, node.name)
+		local params, before, inside, define = signature(node, node.name)
 		table.move(before, 1, #before, #out + 1, out)
-		local head = if analysis.inline[node] then "local function " .. id else id .. " = function"
-		table.insert(out, head .. params .. "\n" .. functionBody(node, inside) .. "end")
+		if define then
+			-- Declared first, so the function can call itself.
+			if analysis.inline[node] then table.insert(out, "local " .. id) end
+			table.insert(out, id .. " = " .. define .. "function" .. params .. "\n" .. functionBody(node, inside) .. "end)")
+		else
+			local head = if analysis.inline[node] then "local function " .. id else id .. " = function"
+			table.insert(out, head .. params .. "\n" .. functionBody(node, inside) .. "end")
+		end
 		for i = #decorators, 1, -1 do table.insert(out, id .. " = " .. decorators[i] .. "(" .. id .. ")") end
 	end
 
@@ -741,14 +849,16 @@ return function(module, analysis, libraries, root)
 				end
 				if #decorators > 0 and not wrapper then fail(member, "only property, staticmethod and classmethod method decorators are supported") end
 				if member.isAsync then fail(member, "async methods are not supported") end
-				if string.match(member.name, "^__.*__$") and member.name ~= "__init__" and member.name ~= "__str__" and member.name ~= "__repr__" and member.name ~= "__enter__" and member.name ~= "__exit__" then
+				if string.match(member.name, "^__.*__$") and member.name ~= "__init__" and member.name ~= "__str__" and member.name ~= "__repr__" and member.name ~= "__enter__" and member.name ~= "__exit__"
+					and member.name ~= "__eq__" and member.name ~= "__len__" and member.name ~= "__bool__" and member.name ~= "__getitem__" and member.name ~= "__setitem__" and member.name ~= "__contains__" then
 					fail(member, member.name .. " is not supported")
 				end
 				members[member.name] = true
-				local params, before, inside = signature(member, member.name)
+				local params, before, inside, define = signature(member, member.name)
 				table.move(before, 1, #before, #out + 1, out)
 				table.insert(classes, { name = id, self = member.params[1] and ident(member.params[1].id) })
 				local made = "function" .. params .. "\n" .. functionBody(member, inside) .. "end"
+				if define then made = define .. made .. ")" end
 				table.insert(out, field(id, member.name) .. " = " .. (if wrapper then wrapper .. "(" .. made .. ")" else made))
 				table.remove(classes)
 			elseif member.kind == "Assign" and #member.targets == 1 and member.targets[1].kind == "Name" then
@@ -929,10 +1039,16 @@ return function(module, analysis, libraries, root)
 					table.insert(lines, "if __pyvars[" .. quote(id) .. "] ~= nil then " .. ident(id) .. " = __pyvars[" .. quote(id) .. "] end")
 				end
 				table.insert(out, "do\n" .. indent(table.concat(lines, "\n")) .. "\nend")
+			elseif value.kind == "Yield" then table.insert(out, expr(value))
+			elseif value.kind == "YieldFrom" then table.insert(out, use("__pyX") .. ".yieldFrom(" .. expr(value.value) .. ")")
 			elseif value.kind == "Call" then
 				local text = expr(value)
 				table.insert(out, (if string.sub(text, 1, 1) == "(" then ";" else "") .. text)
 			else table.insert(out, "local _ = " .. expr(value)) end
+		elseif kind == "Yield" then table.insert(out, expr(node))
+		elseif kind == "YieldFrom" then
+			if not inFunction then fail(node, "'yield' outside function") end
+			table.insert(out, use("__pyX") .. ".yieldFrom(" .. expr(node.value) .. ")")
 		elseif kind == "Try" then tryStatement(node, out)
 		elseif kind == "With" then withStatement(node, out, 1)
 		elseif kind == "Raise" then
