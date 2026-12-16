@@ -18,7 +18,7 @@ end
 local RESERVED = set("and break do else elseif end false for function if in local nil not or repeat return then true until while continue")
 -- Python built-ins that must not fall through to a Luau global of the same name, or have no translation.
 -- Built-ins the generated code takes from the PreviewBuiltins module.
-local EXTRA_BUILTINS = set("input sorted reversed zip map filter any all round ord chr repr next iter pow divmod format callable type getattr setattr hasattr delattr hash id slice property staticmethod classmethod issubclass open eval exec compile")
+local EXTRA_BUILTINS = set("object isinstance input sorted reversed zip map filter any all round ord chr repr next iter pow divmod format callable type getattr setattr hasattr delattr hash id slice property staticmethod classmethod issubclass open eval exec compile")
 local EXCEPTIONS = set("BaseException Exception KeyboardInterrupt SystemExit ArithmeticError ZeroDivisionError OverflowError AssertionError AttributeError EOFError LookupError IndexError KeyError NameError OSError FileNotFoundError FileExistsError RuntimeError NotImplementedError RecursionError StopIteration TypeError ValueError SyntaxError")
 local UNSUPPORTED_BUILTINS = set("object vars dir globals locals bytes bytearray complex memoryview ascii breakpoint help aiter anext require")
 -- Libraries that are plain Luau modules. The others need the Interpreter's environment.
@@ -207,6 +207,9 @@ end
 helper("__pycall", { "__pyrt", "__pylt", "__pyplainall", "__pyX" }, [[
 local __pylistmethods = getmetatable(__pyrt.newList({})).__index
 local function __pycall(object, name, ...)
+	-- Function attributes such as f.register(int) and f.cache_info().
+	local attributes = type(object) == "function" and __pyrt.fnAttributes[object]
+	if attributes and attributes[name] then return attributes[name](...) end
 	if type(object) == "function" and name == "send" and __pyX.isGenerator(object) then return __pyX.send(object, (...)) end
 	if __pyX.isBuiltinValue(object) then
 		-- sort() compares here, so that the script's own classes can be ordered.
@@ -805,7 +808,7 @@ return function(module, analysis, libraries, root)
 				return use("__pyX") .. ".unbound(" .. quote(node.name) .. ")"
 			end
 			local object = expr(node.object)
-			if usesForeign or VALUE_METHODS[node.name] then return use("__pyX") .. ".attr(" .. object .. ", " .. quote(node.name) .. ")" end
+			if usesForeign or VALUE_METHODS[node.name] or node.name == "register" then return use("__pyX") .. ".attr(" .. object .. ", " .. quote(node.name) .. ")" end
 			if node.object.kind ~= "Name" and node.object.kind ~= "Attribute" then object = "(" .. object .. ")" end
 			return field(object, node.name)
 		elseif kind == "Index" then return call("__pyget", expr(node.object), expr(node.index))
@@ -876,13 +879,33 @@ return function(module, analysis, libraries, root)
 		return fail(node, kind .. " is not supported by the Luau preview")
 	end
 
+	-- The analyzer does not resolve annotations, so name the type directly: built-in types by
+	-- their name, the script's own classes by their variable.
+	local function annotationType(params, first)
+		for i = first, #params do
+			local annotation = params[i].annotation
+			if annotation then
+				if annotation.kind ~= "Name" then return nil end
+				local builtin = table.find({ "bool", "int", "float", "str", "tuple", "list", "set", "frozenset", "dict" }, annotation.id)
+				return if builtin then quote(annotation.id) else ident(annotation.id)
+			end
+		end
+		return nil
+	end
+
 	local function functionDef(node, out)
 		if node.isAsync then fail(node, "async functions are not supported") return end
 		local id = ident(node.name)
 		local decorators = {}
 		for _, decorator in node.decorators or {} do
 			local temp = fresh("dec")
-			table.insert(out, "local " .. temp .. " = " .. expr(decorator))
+			local value = expr(decorator)
+			-- A bare @f.register dispatches on the first annotation, which the generated Lua drops otherwise.
+			if decorator.kind == "Attribute" and decorator.name == "register" then
+				local class = annotationType(node.params, 1)
+				if class then value = call("__pycall", expr(decorator.object), quote("register"), class) end
+			end
+			table.insert(out, "local " .. temp .. " = " .. value)
 			table.insert(decorators, temp)
 		end
 		local params, before, inside, define = signature(node, node.name)
@@ -896,6 +919,42 @@ return function(module, analysis, libraries, root)
 			table.insert(out, head .. params .. "\n" .. functionBody(node, inside) .. "end")
 		end
 		for i = #decorators, 1, -1 do table.insert(out, id .. " = " .. decorators[i] .. "(" .. id .. ")") end
+	end
+
+	-- What `decorator` refers to in functools, if it was imported from there.
+	local function functoolsName(decorator)
+		local target = if decorator.kind == "Call" then decorator.func else decorator
+		local found
+		for _, statement in module.body do
+			if statement.kind == "Import" then
+				for _, item in statement.names do
+					if item.module == "functools" and target.kind == "Attribute" and target.object.kind == "Name"
+						and target.object.id == (item.alias or item.module) then
+						found = target.name
+					end
+				end
+			elseif statement.kind == "ImportFrom" and statement.module == "functools" then
+				for _, item in statement.names do
+					if target.kind == "Name" and target.id == (item.alias or item.name) then found = item.name end
+				end
+			end
+		end
+		return found
+	end
+
+	local function decoratorRef(node)
+		if node.kind == "Name" then return ident(node.id) end
+		return field(ident(node.object.id), node.name)
+	end
+
+	-- A functools method decorator as Luau; lru_cache may be called with maxsize.
+	local function functoolsDecorator(d)
+		if d.kind ~= "Call" then return decoratorRef(d) end
+		local size = d.args[1]
+		for _, keyword in d.keywords or {} do
+			if keyword.name == "maxsize" then size = keyword.value end
+		end
+		return decoratorRef(d.func) .. "(" .. (if size then expr(size) else "") .. ")"
 	end
 
 	local function classDef(node, out)
@@ -921,9 +980,22 @@ return function(module, analysis, libraries, root)
 						wrapper = use("__pyX") .. "." .. d.id
 					elseif d.kind == "Attribute" and d.object.kind == "Name" and d.object.id == member.name and (d.name == "setter" or d.name == "deleter") then
 						wrapper = field(field(id, member.name), d.name)
+					elseif d.kind == "Attribute" and d.name == "register" and d.object.kind == "Name" and members[d.object.id] then
+						-- Bare @f.register: dispatch on the first annotated parameter after self.
+						local class = annotationType(member.params, 2)
+						if class then wrapper = field(field(id, d.object.id), "register") .. "(" .. class .. ")" end
+					elseif d.kind == "Call" and d.func.kind == "Attribute" and d.func.name == "register"
+						and d.func.object.kind == "Name" and members[d.func.object.id] and #d.args == 1 then
+						local class = annotationType({ { annotation = d.args[1] } }, 1)
+						if class then wrapper = field(field(id, d.func.object.id), "register") .. "(" .. class .. ")" end
+					else
+						local kind = functoolsName(d)
+						if kind == "singledispatchmethod" or kind == "cached_property" or kind == "cache" or kind == "lru_cache" then
+							wrapper = functoolsDecorator(d)
+						end
 					end
 				end
-				if #decorators > 0 and not wrapper then fail(member, "only property, staticmethod and classmethod method decorators are supported") end
+				if #decorators > 0 and not wrapper then fail(member, "this method decorator is not supported (property, staticmethod, classmethod and functools cache, lru_cache, cached_property and singledispatchmethod are)") end
 				if member.isAsync then fail(member, "async methods are not supported") end
 				if string.match(member.name, "^__.*__$") and member.name ~= "__init__" and member.name ~= "__str__" and member.name ~= "__repr__" and member.name ~= "__enter__" and member.name ~= "__exit__"
 					and member.name ~= "__eq__" and member.name ~= "__len__" and member.name ~= "__bool__" and member.name ~= "__getitem__" and member.name ~= "__setitem__" and member.name ~= "__contains__"
