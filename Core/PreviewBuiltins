@@ -76,6 +76,9 @@ end
 
 ------------------------------------------------------------ ordering
 local function lessThan(a, b)
+	local first = type(a) == "table" and getmetatable(a)
+	local second = type(b) == "table" and getmetatable(b)
+	if (first and first.__pycompare) or (second and second.__pycompare) then return py.truthy(B.compare("<", a, b)) end
 	if Numbers.isNumeric(a) and Numbers.isNumeric(b) then return Numbers.compare(a, b) == -1 end
 	if type(a) == "string" and type(b) == "string" then return a < b end
 	if (py.isTuple(a) and py.isTuple(b)) or (builtins.isinstance(a, builtins.list) and builtins.isinstance(b, builtins.list)) then
@@ -135,6 +138,9 @@ function B.maxWith(options, ...) return extreme("max", function(a, b) return les
 ------------------------------------------------------------ iterators
 function B.iter(value)
 	if type(value) == "function" and py.iterators[value] then return value end
+	-- An instance stays lazy: its __next__ may never stop.
+	local custom = type(value) == "table" and getmetatable(value)
+	if custom and custom.__pyiter then return custom.__pyiter(value) end
 	local list, position = items(value), 0
 	return iteratorOf("iterator", function()
 		position += 1
@@ -143,6 +149,15 @@ function B.iter(value)
 end
 
 function B.next(iterator, ...)
+	local custom = type(iterator) == "table" and getmetatable(iterator)
+	if custom and custom.__pynext then
+		local item = custom.__pynext(iterator)
+		if item == nil then
+			if select("#", ...) > 0 then return (...) end
+			fail("StopIteration")
+		end
+		return py.load(item)
+	end
 	if type(iterator) ~= "function" or not py.iterators[iterator] then fail("TypeError: object is not an iterator") end
 	local item = iterator()
 	if item == nil then
@@ -300,6 +315,7 @@ end
 function B.callable(value)
 	if type(value) == "function" then return py.iterators[value] == nil end
 	local meta = type(value) == "table" and getmetatable(value)
+	if meta and meta.__pyclass then return meta.__pycallable() end
 	return meta ~= nil and meta ~= false and meta.__call ~= nil
 end
 
@@ -389,6 +405,7 @@ function B.newClass(name, base)
 	classes[class] = info
 
 	function info.allocate()
+		if lookup(class, "__next__") then info.instance.__pynext = info.nextOf end
 		local object = setmetatable({}, info.instance)
 		fields[object] = {}
 		return object
@@ -419,7 +436,51 @@ function B.newClass(name, base)
 	end
 	instance.__pygetitem = function(object, key) return special("__getitem__", "is not subscriptable")(object, key) end
 	instance.__pysetitem = function(object, key, value) special("__setitem__", "does not support item assignment")(object, key, value) end
-	instance.__pycontains = function(object, item) return py.truthy(special("__contains__", "has no __contains__")(object, item)) end
+	instance.__pycontains = function(object, item)
+		local method = lookup(class, "__contains__")
+		if method then return py.truthy(method(object, item)) end
+		for _, stored in py.iter(object) do
+			if py.load(py.store(stored)) == item then return true end
+		end
+		return false
+	end
+	instance.__pydelitem = function(object, key) special("__delitem__", "does not support item deletion")(object, key) end
+	instance.__call = function(object, ...) return special("__call__", "is not callable")(object, ...) end
+	instance.__pycallable = function() return lookup(class, "__call__") ~= nil end
+
+	-- The operator methods: nil when neither side defines one.
+	instance.__pymethod = function(method) return lookup(class, method) end
+	instance.__pybinary = function(op, a, b) return B.binary(op, a, b) end
+	instance.__pycompare = true
+
+	local function nextOf(object)
+		local ok, result = pcall(lookup(class, "__next__"), object)
+		if ok then return py.store(result) end
+		if B.matches(B.caught(result), B.StopIteration) then return nil end
+		error(result, 0)
+	end
+	instance.__pyiter = function(object)
+		if lookup(class, "__iter__") then
+			local result = lookup(class, "__iter__")(object)
+			if type(result) == "function" and py.iterators[result] then return result end
+			local meta = type(result) == "table" and getmetatable(result)
+			if meta and meta.__pynext then
+				return iteratorOf("iterator", function() return meta.__pynext(result) end)
+			end
+			return fail("TypeError: iter() returned non-iterator")
+		end
+		local getitem = special("__getitem__", "is not iterable")
+		local position = -1
+		return iteratorOf("iterator", function()
+			position += 1
+			local ok, result = pcall(getitem, object, position)
+			if ok then return py.store(result) end
+			if B.matches(B.caught(result), B.IndexError) then return nil end
+			error(result, 0)
+		end)
+	end
+	-- Only classes that define __next__ are iterators.
+	info.nextOf = nextOf
 	instance.__index = function(object, key)
 		if key == "__class__" then return class end
 		local member = lookup(class, key)
@@ -476,6 +537,85 @@ function B.super(owner, self, name)
 	end
 	if type(member) == "function" then return bind(member, self) end
 	return resolve(member, self, owner)
+end
+
+------------------------------------------------------------ operators
+local OPERATORS = { ["+"] = "add", ["-"] = "sub", ["*"] = "mul", ["/"] = "truediv", ["//"] = "floordiv", ["%"] = "mod", ["**"] = "pow" }
+local COMPARISONS = { ["<"] = { "__lt__", "__gt__" }, ["<="] = { "__le__", "__ge__" } }
+
+local function methodOf(value, name)
+	local meta = type(value) == "table" and getmetatable(value)
+	return meta and meta.__pymethod and meta.__pymethod(name)
+end
+
+-- a.__op__(b), then b.__rop__(a).
+function B.binary(op, a, b)
+	local method = methodOf(a, "__" .. OPERATORS[op] .. "__")
+	if method then return method(a, b) end
+	method = methodOf(b, "__r" .. OPERATORS[op] .. "__")
+	if method then return method(b, a) end
+	return fail("TypeError: unsupported operand type(s) for " .. op)
+end
+
+function B.compare(op, a, b)
+	local names = COMPARISONS[op]
+	local method = methodOf(a, names[1])
+	if method then return method(a, b) end
+	method = methodOf(b, names[2])
+	if method then return method(b, a) end
+	return fail("TypeError: these values cannot be ordered")
+end
+
+-- __neg__, __pos__ and __abs__; anything else gets the ordinary operation.
+function B.negate(value)
+	local method = methodOf(value, "__neg__")
+	if method then return method(value) end
+	return Numbers.negate(value)
+end
+function B.positive(value)
+	local method = methodOf(value, "__pos__")
+	if method then return method(value) end
+	return value
+end
+function B.abs(value)
+	local method = methodOf(value, "__abs__")
+	if method then return method(value) end
+	return Numbers.abs(value)
+end
+
+------------------------------------------------------------ *, ** inside literals
+-- Pairs of (starred, value), packed with a count so None and long lists survive.
+function B.collect(...)
+	local result, n = {}, 0
+	for i = 1, select("#", ...), 2 do
+		local starred, value = select(i, ...)
+		if starred then
+			for _, item in py.iter(value) do
+				n += 1
+				result[n] = py.load(py.store(item))
+			end
+		else
+			n += 1
+			result[n] = value
+		end
+	end
+	result.n = n
+	return result
+end
+
+-- Triples of (spread, key or mapping, value).
+function B.mergeDict(...)
+	local result = py.newDict({})
+	for i = 1, select("#", ...), 3 do
+		local spread, key, value = select(i, ...)
+		if spread then
+			if not py.isDict(key) then fail("TypeError: argument after ** must be a mapping") end
+			for _, name in py.iter(key) do py.dictSet(result, name, py.load(py.dictGet(key, name))) end
+		else
+			py.dictSet(result, key, value)
+		end
+	end
+	return result
 end
 
 ------------------------------------------------------------ keyword arguments and unpacking
@@ -570,6 +710,11 @@ end
 
 function B.callEx(f, keywords, ...)
 	if defs[f] then return defs[f](keywords, ...) end
+	local custom = type(f) == "table" and getmetatable(f)
+	if custom and custom.__pyclass and keywords.n > 0 then
+		local method = custom.__pymethod("__call__")
+		if method and defs[method] then return defs[method](keywords, f, ...) end
+	end
 	if classes[f] then
 		local init = lookup(f, "__init__")
 		if keywords.n == 0 or not (init and defs[init]) then
@@ -673,37 +818,79 @@ function B.method(plain, object, name, keywords, ...)
 end
 
 ------------------------------------------------------------ generators
-local YIELD = {}
+-- Each generator body runs in its own thread and reports through `state`, not through what a
+-- resume returns. That way task.wait() and events work inside it: the caller parks until the
+-- body reaches its next yield.
+local running = setmetatable({}, { __mode = "k" }) -- thread -> state
+local senders = setmetatable({}, { __mode = "k" }) -- generator -> send(value)
 
-function B.yield(value)
-	return coroutine.yield(YIELD, value)
+local function deliver(state, kind, value)
+	state.kind, state.value = kind, value
+	local waiting = state.waiting
+	if waiting then
+		state.waiting = nil
+		-- Deferred, so the body is suspended before the caller can ask for more.
+		task.defer(waiting)
+	end
 end
 
-function B.yieldFrom(source)
-	for _, item in py.iter(source) do coroutine.yield(YIELD, py.load(py.store(item))) end
+-- Returns what the next send() passes in (None for next()).
+function B.yield(value)
+	deliver(running[coroutine.running()], "yield", value)
+	return coroutine.yield()
 end
 
 function B.generator(body)
-	local thread = coroutine.create(body)
-	local done = false
-	return iteratorOf("generator", function()
-		if done then return nil end
-		local ok, mark, value = coroutine.resume(thread)
-		if not ok then
-			done = true
-			error(mark, 0)
-		end
-		if coroutine.status(thread) == "dead" then
-			done = true
-			return nil
-		end
-		if mark ~= YIELD then
-			done = true
-			task.cancel(thread)
-			fail("RuntimeError: waiting inside a generator is not supported by the Luau preview")
-		end
-		return py.store(value)
+	local state = {}
+	local thread = coroutine.create(function()
+		local ok, problem = pcall(body)
+		deliver(state, if ok then "done" else "error", problem)
 	end)
+	running[thread] = state
+	local started, done, busy = false, false, false
+
+	local function step(sent)
+		if done then return nil end
+		if busy then fail("ValueError: generator already executing") end
+		if not started and sent ~= nil then fail("TypeError: can't send non-None value to a just-started generator") end
+		started, busy = true, true
+		state.kind = nil
+		task.spawn(thread, sent)
+		if state.kind == nil then
+			state.waiting = coroutine.running()
+			coroutine.yield()
+		end
+		busy = false
+		if state.kind == "yield" then return py.store(state.value) end
+		done = true
+		if state.kind == "error" then error(state.value, 0) end
+		return nil
+	end
+
+	local generator = iteratorOf("generator", function() return step(nil) end)
+	senders[generator] = step
+	return generator
+end
+
+function B.isGenerator(value)
+	return senders[value] ~= nil
+end
+
+function B.send(generator, value)
+	local item = senders[generator](value)
+	if item == nil then fail("StopIteration") end
+	return py.load(item)
+end
+
+-- send() passes through `yield from` to an inner generator.
+function B.yieldFrom(source)
+	local step = type(source) == "function" and senders[source]
+	if step then
+		local item = step(nil)
+		while item ~= nil do item = step(B.yield(py.load(item))) end
+	else
+		for _, item in py.iter(source) do B.yield(py.load(py.store(item))) end
+	end
 end
 
 ------------------------------------------------------------ attributes and types
