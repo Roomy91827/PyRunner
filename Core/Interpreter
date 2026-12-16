@@ -536,6 +536,12 @@ local function newState(options)
 		return Numbers.integer(r / m)
 	end)
 	
+	-- define() makes new functions, so register their keyword names here.
+	signatures[globals.enumerate] = builtins.__signatures.enumerate
+	signatures[globals.sum] = builtins.__signatures.sum
+	signatures[globals.round] = { { name = "number" }, { name = "ndigits" } }
+	signatures[globals.int] = { { name = "x" }, { name = "base" } }
+
 	-- repr, super and the exception classes are defined in the exceptions section below
 	define("chr", function(n) return utf8.char(n) end)
 	define("ord", function(c) return utf8.codepoint(c) end)
@@ -548,14 +554,38 @@ local function newState(options)
 	end
 	local text = {
 		upper = string.upper, lower = string.lower,
-		split = function(s, sep)
+		split = function(s, sep, maxsplit)
+			local limit = math.huge
+			if maxsplit ~= nil then
+				maxsplit = model.index(maxsplit)
+				if type(maxsplit) ~= "number" or maxsplit % 1 ~= 0 then fail("TypeError: maxsplit must be an integer") end
+				if maxsplit >= 0 then limit = maxsplit end
+			end
+			local parts = {}
 			if sep == nil then
-				local words = {}
-				for w in string.gmatch(s, "%S+") do table.insert(words, w) end
-				return py.newList(words)
+				local at = string.find(s, "%S")
+				while at do
+					-- Out of splits: the rest of the string is the last item.
+					if #parts >= limit then
+						table.insert(parts, string.sub(s, at))
+						break
+					end
+					local space = string.find(s, "%s", at)
+					table.insert(parts, string.sub(s, at, if space then space - 1 else -1))
+					at = if space then string.find(s, "%S", space) else nil
+				end
+				return py.newList(parts)
 			end
 			if sep == "" then fail("ValueError: empty separator") end
-			return py.newList(string.split(s, sep))
+			local start = 1
+			while #parts < limit do
+				local first, last = string.find(s, sep, start, true)
+				if not first then break end
+				table.insert(parts, string.sub(s, start, first - 1))
+				start = last + 1
+			end
+			table.insert(parts, string.sub(s, start))
+			return py.newList(parts)
 		end,
 		join = function(s, v)
 			local list = items(v)
@@ -600,6 +630,7 @@ local function newState(options)
 		text.format = stringLib.format
 		textSignatures.format = { { name = "s" } }
 	end
+	textSignatures.split = { { name = "s" }, { name = "sep" }, { name = "maxsplit" } }
 	-- maketrans is a static method: reachable through a string instance,
 	-- but the receiver is dropped rather than passed on as 'x'.
 	do
@@ -737,7 +768,8 @@ local function newState(options)
 		if type(object) == "string" then
 			local m = text[name]
 			value = m and function(...) return m(object, ...) end
-			if value and textSignatures[name] then signatures[value] = textSignatures[name] end
+			-- The receiver is already bound, so keyword positions start after it.
+			if value and textSignatures[name] then signatures[value] = { table.unpack(textSignatures[name], 2) } end
 		elseif isNumeric(object) then
 			value = numberMethod(object, name)
 		elseif ROBLOX_LIBRARIES[object] then
