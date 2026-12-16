@@ -746,6 +746,11 @@ end
 
 function py.iter(value)
 	local index = 0
+	-- Instances of classes in the Luau preview turn into an iterator first (__iter__ or __getitem__).
+	local custom = type(value) == "table" and getmetatable(value)
+	if custom and custom.__pyiter then
+		value = custom.__pyiter(value)
+	end
 	if type(value) == "string" then
 		value = py.newList(characters(value))
 	end
