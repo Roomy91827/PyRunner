@@ -369,6 +369,9 @@ local defNames = setmetatable({}, { __mode = "k" })
 local function bind(f, first)
 	local bound = function(...) return f(first, ...) end
 	local binder = defs[f]
+	if py.keywordCalls[f] then
+		binder = function(keywords, ...) return B.callEx(f, keywords, ...) end
+	end
 	if binder then
 		defs[bound] = function(keywords, ...) return binder(keywords, first, ...) end
 		defNames[bound] = defNames[f]
@@ -377,8 +380,17 @@ local function bind(f, first)
 end
 
 -- How a class member looks from `object` (nil when read on the class itself).
-local function resolve(member, object, class)
+local function resolve(member, object, class, name)
 	if member == py.NONE then return nil end
+	if type(member) == "table" and getmetatable(member) == nil and rawget(member, "__get__") then
+		if rawget(member, "__cached_property") and object ~= nil then
+			-- Kept with the instance's own attributes, so it is computed once and can be deleted.
+			local result = member.func(object)
+			fields[object][name] = py.store(result)
+			return result
+		end
+		return member:__get__(object, class, name)
+	end
 	if type(member) == "table" and wrappers[member] then
 		if member.kind == "static" then return member.f end
 		if member.kind == "classmethod" then return bind(member.f, class) end
@@ -403,6 +415,7 @@ function B.newClass(name, base)
 	local class = {}
 	local info = { name = name, base = base, members = {} }
 	classes[class] = info
+	py.classInfo[class] = info
 
 	function info.allocate()
 		if lookup(class, "__next__") then info.instance.__pynext = info.nextOf end
@@ -489,7 +502,7 @@ function B.newClass(name, base)
 			if own ~= nil then return py.load(own) end
 		end
 		if member == nil then return missing(class, key) end
-		return resolve(member, object, class)
+		return resolve(member, object, class, key)
 	end
 	instance.__newindex = function(object, key, value)
 		local member = lookup(class, key)
@@ -509,7 +522,7 @@ function B.newClass(name, base)
 			if key == "__parent" or key == "__base" then return base end
 			local member = lookup(class, key)
 			if member == nil then return missing(class, key) end
-			return resolve(member, nil, class)
+			return resolve(member, nil, class, key)
 		end,
 		__newindex = function(_, key, value) info.members[key] = py.store(value) end,
 		__call = function(_, ...)
@@ -536,7 +549,7 @@ function B.super(owner, self, name)
 		return bind(member.f, if classes[self] then self else self.__class__)
 	end
 	if type(member) == "function" then return bind(member, self) end
-	return resolve(member, self, owner)
+	return resolve(member, self, owner, name)
 end
 
 ------------------------------------------------------------ operators
@@ -834,6 +847,15 @@ end
 
 function B.callEx(f, keywords, ...)
 	if defs[f] then return defs[f](keywords, ...) end
+	local forward = keywords.n > 0 and py.keywordCalls[f]
+	if forward then
+		local args, values = table.pack(...), {}
+		for i = 1, keywords.n do values[keywords.names[i]] = keywords.values[i] end
+		return forward(args, keywords.names, values, function(target, first)
+			if first ~= nil then return B.callEx(target, keywords, first, table.unpack(args, 1, args.n)) end
+			return B.callEx(target, keywords, table.unpack(args, 1, args.n))
+		end)
+	end
 	local custom = type(f) == "table" and getmetatable(f)
 	if custom and custom.__pyclass and keywords.n > 0 then
 		local method = custom.__pymethod("__call__")
@@ -859,6 +881,10 @@ function B.callEx(f, keywords, ...)
 		return result
 	end
 	if keywords.n == 0 then return f(...) end
+	local functools = require(TranslationModule.PythonLibraries.functools)
+	if f == functools.lru_cache and keywords.n == 1 and keywords.names[1] == "maxsize" and select("#", ...) == 0 then
+		return f(keywords.values[1])
+	end
 	local named = {}
 	for i = 1, keywords.n do named[keywords.names[i]] = py.store(keywords.values[i]) end
 	return guard(host().call, f, table.pack(...), named)
@@ -1075,19 +1101,40 @@ function B.nameOf(value)
 	return value.__name__
 end
 
+B.object = B.newClass("object")
+
+-- Everything is an instance of object; the rest is the library's isinstance.
+function B.isinstance(value, class)
+	if class == B.object then return true end
+	if type(class) == "table" and py.isTuple(class) and table.find(class, B.object) then return true end
+	return builtins.isinstance(value, class)
+end
+
+local function inherits(class, target)
+	if target == B.object or class == target or (class == builtins.bool and target == builtins.int) then return true end
+	while classes[class] do
+		class = classes[class].base
+		if class == target then return true end
+	end
+	return false
+end
+
+local function isClass(value)
+	if classes[value] then return true end
+	if type(value) == "table" then return rawget(value, "__isclass") == true end
+	return type(value) == "function" and builtins.__typenames[value] ~= nil
+end
+
 function B.issubclass(class, target)
+	if not isClass(class) then fail("TypeError: issubclass() arg 1 must be a class") end
 	if type(target) == "table" and py.isTuple(target) then
 		for _, option in target do
 			if B.issubclass(class, option) then return true end
 		end
 		return false
 	end
-	if class == target then return true end
-	while classes[class] do
-		class = classes[class].base
-		if class == target then return true end
-	end
-	return false
+	if not isClass(target) then fail("TypeError: issubclass() arg 2 must be a class or a tuple of classes") end
+	return inherits(class, target)
 end
 
 local identities, lastIdentity = setmetatable({}, { __mode = "k" }), 0
@@ -1175,7 +1222,7 @@ end
 
 local function isException(value)
 	local meta = type(value) == "table" and getmetatable(value)
-	return meta ~= nil and meta ~= false and meta.__pyclass ~= nil and B.issubclass(meta.__pyclass, BaseException)
+	return meta ~= nil and meta ~= false and meta.__pyclass ~= nil and inherits(meta.__pyclass, BaseException)
 end
 
 -- What an except block receives: errors from the runtime are "Name: text" strings.
