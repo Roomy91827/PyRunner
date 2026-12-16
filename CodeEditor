@@ -104,6 +104,69 @@ function CodeEditor.new(Frame, Gui, Code)
 		SettingText = false
 	end
 
+	------------------------------------------------------------ auto indent
+
+	-- The line without a trailing comment or spaces. A # inside quotes is kept.
+	local function codeOf(Line)
+		local Quote = nil
+		local Index = 1
+		while Index <= #Line do
+			local Char = string.sub(Line, Index, Index)
+			if Quote then
+				if Char == "\\" then
+					Index += 1
+				elseif Char == Quote then
+					Quote = nil
+				end
+			elseif Char == "'" or Char == '"' then
+				Quote = Char
+			elseif Char == "#" then
+				Line = string.sub(Line, 1, Index - 1)
+				break
+			end
+			Index += 1
+		end
+		return (string.gsub(Line, "%s+$", ""))
+	end
+
+	-- If New is Old with one Return typed at the caret, returns the text with the next
+	-- line indented, and where the caret goes.
+	local function autoIndent(Old, New)
+		if #New ~= #Old + 1 or not Input:IsFocused() then
+			return nil
+		end
+
+		-- The caret may or may not have moved past the new line yet.
+		local Cursor = Input.CursorPosition
+		local At = nil
+		for _, Position in { Cursor - 1, Cursor } do
+			if Position >= 1 and string.sub(New, Position, Position) == "\n"
+				and string.sub(New, 1, Position - 1) .. string.sub(New, Position + 1) == Old then
+				At = Position
+				break
+			end
+		end
+		if not At then
+			return nil
+		end
+
+		local Line = string.match(string.sub(New, 1, At - 1), "[^\n]*$")
+		local Indent = #string.match(Line, "^ *")
+		local Stripped = codeOf(Line)
+		local First = string.match(Stripped, "^%s*([%a_]+)")
+
+		if string.find(Stripped, "[:%(%[{]$") then
+			Indent += 4
+		elseif First == "return" or First == "pass" or First == "break" or First == "continue" or First == "raise" then
+			Indent = math.max(Indent - 4, 0)
+		end
+
+		-- Text carried down from a split line gets the new indent, not its old spaces.
+		local Rest = string.gsub(string.sub(New, At + 1), "^ +", "")
+
+		return string.sub(New, 1, At) .. string.rep(" ", Indent) .. Rest, At + Indent + 1
+	end
+
 	------------------------------------------------------------ problems
 
 	local Problems = {} -- { row (visible line), from, to, severity, message }
@@ -409,6 +472,14 @@ function CodeEditor.new(Frame, Gui, Code)
 
 			if Repaired then
 				setEditorText(Repaired)
+				return
+			end
+
+			local Indented, Position = autoIndent(LastText, Input.Text)
+
+			if Indented and Indented ~= Input.Text then
+				setEditorText(Indented)
+				Input.CursorPosition = Position
 				return
 			end
 
