@@ -212,6 +212,12 @@ function _.max(...)
 end
 
 function _.len(value)
+	-- Instances of classes in the Luau preview answer through __len__.
+	local custom = type(value) == "table" and getmetatable(value)
+	if custom and custom.__pylen then
+		return custom.__pylen(value)
+	end
+
 	if type(value) == "string" then
 		return utf8.len(value) or #value
 	elseif type(value) ~= "table" then
