@@ -1,0 +1,675 @@
+-- Find bar for one code editor. Every tab has its own.
+-- Ctrl+F or the toolbar's Find button opens it in the top right corner of the pane.
+-- It searches the whole program, folded blocks included: jumping to a match
+-- inside a fold opens that fold. Every match is lit up in the code and the
+-- current one is brighter. Enter / Shift+Enter (or the arrows) go to the next /
+-- previous match, Esc closes the bar and leaves the match selected in the code.
+--
+-- Layout is Scale only. The pixel numbers in here are measuring sticks that
+-- decide WHICH percentages to apply; they never size a GUI object directly.
+
+local UserInputService = game:GetService("UserInputService")
+
+local Folding = require(script.Parent:WaitForChild("Folding"))
+
+local SearchBar = {}
+
+local CARET_X_OFFSET = 2 -- the same text inset the editor uses
+local MAX_MATCHES = 2000
+local MAX_PREFILL = 80 -- longest selection that becomes the search text
+
+local COLORS = {
+	bar = Color3.fromRGB(37, 37, 42),
+	field = Color3.fromRGB(24, 24, 28),
+	text = Color3.fromRGB(230, 230, 235),
+	dim = Color3.fromRGB(150, 150, 170),
+	none = Color3.fromRGB(255, 110, 110),
+	hover = Color3.fromRGB(70, 70, 80),
+	active = Color3.fromRGB(0, 122, 204),
+	match = Color3.fromRGB(200, 160, 40),
+	current = Color3.fromRGB(240, 140, 40),
+}
+
+-- Frame is the editor's ScrollingFrame, Input its TextBox, textWidth the
+-- editor's own text measuring function.
+function SearchBar.attach(Frame, Input, textWidth)
+	local Console = Frame.Parent
+	local Connections = {}
+
+	local function connect(Signal, Callback)
+		table.insert(Connections, Signal:Connect(Callback))
+	end
+
+	local Open = false
+	local Destroyed = false
+	local CaseSensitive = false
+
+	local Matches = {} -- { From, Line, Col, Length } in the full program
+	local Capped = false
+	local Current = 0
+	local Anchor = { Line = 1, Col = 0 } -- where the search starts from
+	local Full = nil -- the full program as last searched
+	local RowOf = {} -- real line -> row on screen (folded lines have none)
+	local VisibleLines = {}
+	local Boxes = {}
+	local Queued = false
+
+	------------------------------------------------------------ the bar
+
+	local Bar = Instance.new("Frame")
+	Bar.Name = "SearchBar"
+	Bar.AnchorPoint = Vector2.new(1, 0)
+	Bar.BackgroundColor3 = COLORS.bar
+	Bar.BorderSizePixel = 0
+	Bar.Active = true -- clicks on the bar never fall through to the code
+	Bar.ZIndex = 9
+	Bar.Visible = false
+	Bar.Parent = Console
+
+	local function part(Class, Name, X, Width)
+		local Object = Instance.new(Class)
+
+		Object.Name = Name
+		Object.Position = UDim2.fromScale(X, 0.1)
+		Object.Size = UDim2.fromScale(Width, 0.8)
+		Object.BorderSizePixel = 0
+		Object.Font = Enum.Font.Code
+		Object.TextColor3 = COLORS.text
+		Object.ZIndex = 10
+		Object.Parent = Bar
+
+		return Object
+	end
+
+	local function button(Name, Text, X, Width)
+		local Object = part("TextButton", Name, X, Width)
+
+		Object.Text = Text
+		Object.AutoButtonColor = false
+		Object.BackgroundColor3 = COLORS.hover
+		Object.BackgroundTransparency = 1
+
+		return Object
+	end
+
+	local Field = part("TextBox", "Field", 0.02, 0.43)
+	Field.BackgroundColor3 = COLORS.field
+	Field.ClearTextOnFocus = false
+	Field.PlaceholderText = "Find"
+	Field.PlaceholderColor3 = COLORS.dim
+	Field.Text = ""
+	Field.TextXAlignment = Enum.TextXAlignment.Left
+
+	local Padding = Instance.new("UIPadding")
+	Padding.PaddingLeft = UDim.new(0.04, 0)
+	Padding.PaddingRight = UDim.new(0.04, 0)
+	Padding.Parent = Field
+
+	local Count = part("TextLabel", "Count", 0.46, 0.18)
+	Count.BackgroundTransparency = 1
+	Count.TextColor3 = COLORS.dim
+	Count.Text = ""
+	Count.TextTruncate = Enum.TextTruncate.AtEnd
+
+	local Previous = button("Previous", "▲", 0.65, 0.08)
+	local Next = button("Next", "▼", 0.74, 0.08)
+	local Case = button("Case", "Aa", 0.83, 0.08)
+	local CloseButton = button("Close", "x", 0.92, 0.07)
+
+	local Buttons = { Previous, Next, Case, CloseButton }
+
+	local function paintCase()
+		Case.BackgroundColor3 = if CaseSensitive then COLORS.active else COLORS.hover
+		Case.BackgroundTransparency = if CaseSensitive then 0.1 else 1
+	end
+
+	for _, Object in Buttons do
+		Object.MouseEnter:Connect(function()
+			if Object ~= Case or not CaseSensitive then
+				Object.BackgroundColor3 = COLORS.hover
+				Object.BackgroundTransparency = 0.4
+			end
+		end)
+
+		Object.MouseLeave:Connect(function()
+			if Object == Case then
+				paintCase()
+			else
+				Object.BackgroundTransparency = 1
+			end
+		end)
+	end
+
+	-- Sits in the pane's top right corner, as wide as the pane allows.
+	local function place()
+		local Space = Console.AbsoluteSize
+		local Size = math.max(Input.TextSize - 1, 9)
+
+		Bar.Visible = Open and Frame.Visible
+
+		if Space.X <= 0 or Space.Y <= 0 then
+			return
+		end
+
+		local Width = math.min(Space.X * Frame.Size.X.Scale * 0.96, Size * 26)
+		local Height = Size + 10
+
+		Bar.Size = UDim2.fromScale(Width / Space.X, Height / Space.Y)
+		Bar.Position = UDim2.fromScale(
+			Frame.Position.X.Scale + Frame.Size.X.Scale * 0.97,
+			Frame.Position.Y.Scale + Frame.Size.Y.Scale * 0.02
+		)
+
+		Field.TextSize = Size
+		Count.TextSize = Size
+
+		for _, Object in Buttons do
+			Object.TextSize = Size
+		end
+	end
+
+	------------------------------------------------------------ matches on screen
+
+	-- Lights up the matches that are on screen. Positions are worked out in
+	-- pixels, then handed over as percentages of the pane.
+	local function draw()
+		local Space = Frame.AbsoluteSize
+		local Used = 0
+
+		if Open and Frame.Visible and Space.X > 0 and Space.Y > 0 then
+			local Height = Input.TextSize
+			local Offset = Input.AbsolutePosition - Frame.AbsolutePosition + Frame.CanvasPosition
+			local FirstRow = math.floor(Frame.CanvasPosition.Y / Height) - 1
+			local LastRow = math.ceil((Frame.CanvasPosition.Y + Space.Y) / Height) + 2
+
+			for Index, Match in Matches do
+				local Row = RowOf[Match.Line]
+
+				if not Row or Row < FirstRow or Row > LastRow then
+					continue
+				end
+
+				local Line = VisibleLines[Row]
+
+				if not Line then
+					continue
+				end
+
+				Used += 1
+
+				local Box = Boxes[Used]
+
+				if not Box then
+					Box = Instance.new("Frame")
+					Box.Name = "SearchMatch"
+					Box.BorderSizePixel = 0
+					Box.ZIndex = 3
+					Box.Parent = Frame
+					Boxes[Used] = Box
+				end
+
+				local X = Offset.X + CARET_X_OFFSET + textWidth(string.sub(Line, 1, Match.Col))
+				local Width = textWidth(string.sub(Line, Match.Col + 1, Match.Col + Match.Length))
+				local Y = Offset.Y + (Row - 1) * Height
+
+				Box.BackgroundColor3 = if Index == Current then COLORS.current else COLORS.match
+				Box.BackgroundTransparency = if Index == Current then 0.3 else 0.6
+				Box.Position = UDim2.fromScale(X / Space.X, Y / Space.Y)
+				Box.Size = UDim2.fromScale(math.max(Width, 2) / Space.X, Height / Space.Y)
+				Box.Visible = true
+			end
+		end
+
+		for Index = Used + 1, #Boxes do
+			Boxes[Index].Visible = false
+		end
+	end
+
+	-- Scrolls the code so a match is in view, clear of the bars above and below.
+	local function reveal(Match)
+		local Row = RowOf[Match.Line]
+		local Line = VisibleLines[Row or 0]
+
+		if not Row or not Line then
+			return
+		end
+
+		local Height = Input.TextSize
+		local View = Frame.AbsoluteWindowSize
+		local X = Frame.CanvasPosition.X
+		local Y = Frame.CanvasPosition.Y
+		local Top = (Row - 1) * Height
+
+		if Top < Y + Height * 2 or Top + Height > Y + View.Y - Height * 3 then
+			Y = math.max(Top - View.Y / 2, 0)
+		end
+
+		local Left = CARET_X_OFFSET + textWidth(string.sub(Line, 1, Match.Col))
+		local Right = Left + textWidth(string.sub(Line, Match.Col + 1, Match.Col + Match.Length))
+		local Room = View.X - Input.Position.X.Scale * Frame.AbsoluteSize.X
+
+		if Left < X then
+			X = math.max(Left - Room * 0.25, 0)
+		elseif Right > X + Room then
+			X = Right - Room * 0.75
+		end
+
+		Frame.CanvasPosition = Vector2.new(X, Y)
+	end
+
+	------------------------------------------------------------ searching
+
+	-- What is on screen: which row each real line is on, and the row texts.
+	local function remap()
+		local Text = Input.Text
+		local Numbers = Folding.lineNumbers(Text)
+
+		VisibleLines = string.split(Text, "\n")
+		table.clear(RowOf)
+
+		for Row, Number in Numbers do
+			RowOf[Number] = Row
+		end
+	end
+
+	-- Finds every match in the full program, folded blocks included.
+	local function scan()
+		table.clear(Matches)
+		Capped = false
+
+		local Query = Field.Text
+
+		if Query == "" or not Full then
+			return
+		end
+
+		local Hay = if CaseSensitive then Full else string.lower(Full)
+		local Needle = if CaseSensitive then Query else string.lower(Query)
+		local Start = 1
+		local Line = 1
+		local LineStart = 1
+
+		while true do
+			local From, To = string.find(Hay, Needle, Start, true)
+
+			if not From then
+				break
+			end
+
+			while true do
+				local Break = string.find(Full, "\n", LineStart, true)
+
+				if Break and Break < From then
+					Line += 1
+					LineStart = Break + 1
+				else
+					break
+				end
+			end
+
+			if #Matches >= MAX_MATCHES then
+				Capped = true
+				break
+			end
+
+			table.insert(Matches, { From = From, Line = Line, Col = From - LineStart, Length = To - From + 1 })
+			Start = To + 1
+		end
+	end
+
+	-- The first match at or after where the search started.
+	local function pick()
+		Current = 0
+
+		for Index, Match in Matches do
+			if Match.Line > Anchor.Line or (Match.Line == Anchor.Line and Match.Col >= Anchor.Col) then
+				Current = Index
+				break
+			end
+		end
+
+		if Current == 0 and #Matches > 0 then
+			Current = 1
+		end
+	end
+
+	local function updateCount()
+		local Searching = Field.Text ~= ""
+
+		if not Searching then
+			Count.Text = ""
+		elseif #Matches == 0 then
+			Count.Text = "0/0"
+		else
+			Count.Text = string.format("%d/%d%s", Current, #Matches, if Capped then "+" else "")
+		end
+
+		Count.TextColor3 = if Searching and #Matches == 0 then COLORS.none else COLORS.dim
+	end
+
+	-- Opens the folds around a hidden line until it is on screen.
+	local function unfoldTo(Line)
+		for _ = 1, 20 do
+			local Text = Input.Text
+			local Numbers = Folding.lineNumbers(Text)
+			local Lines = string.split(Text, "\n")
+			local Header = 1
+
+			for Row, Number in Numbers do
+				if Number == Line then
+					return true
+				end
+
+				if Number < Line then
+					Header = Row
+				else
+					break
+				end
+			end
+
+			if not Folding.isFolded(Lines[Header]) then
+				return false
+			end
+
+			Input.Text = Folding.toggle(Text, Header)
+		end
+
+		return false
+	end
+
+	local function goTo(Index)
+		if #Matches == 0 then
+			return
+		end
+
+		Current = ((Index - 1) % #Matches) + 1
+
+		local Match = Matches[Current]
+		Anchor = { Line = Match.Line, Col = Match.Col }
+
+		local Unfolded = false
+
+		if not RowOf[Match.Line] then
+			Unfolded = unfoldTo(Match.Line)
+			remap()
+		end
+
+		reveal(Match)
+		updateCount()
+		draw()
+
+		-- The pane takes a moment to grow after a fold opens.
+		if Unfolded then
+			task.delay(0.1, function()
+				if Open and not Destroyed and Matches[Current] == Match then
+					reveal(Match)
+					draw()
+				end
+			end)
+		end
+	end
+
+	local function step(Direction)
+		goTo(Current + Direction)
+	end
+
+	-- Searches again. The program is only searched again when it (or the
+	-- query) really changed; folding alone never changes the full program.
+	local function recheck(ForceScan)
+		local NewFull = Folding.expand(Input.Text)
+
+		if ForceScan or NewFull ~= Full then
+			Full = NewFull
+			scan()
+			pick()
+		end
+
+		remap()
+		updateCount()
+		draw()
+	end
+
+	-- Edits arrive in bursts; search once per frame at most.
+	local function queue()
+		if Queued or not Open then
+			return
+		end
+
+		Queued = true
+
+		task.defer(function()
+			Queued = false
+
+			if Open and not Destroyed then
+				recheck(false)
+			end
+		end)
+	end
+
+	------------------------------------------------------------ opening and closing
+
+	-- The line and column of the caret, in the full program.
+	local function caretAnchor()
+		local Cursor = Input.CursorPosition
+
+		if Cursor < 1 then
+			return Anchor
+		end
+
+		local Before = string.split(string.sub(Input.Text, 1, Cursor - 1), "\n")
+		local Numbers = Folding.lineNumbers(Input.Text)
+
+		return { Line = Numbers[#Before] or 1, Col = #Before[#Before] }
+	end
+
+	-- Text selected in the code, if it is short and on one line.
+	local function selectedText()
+		local From = Input.SelectionStart
+		local To = Input.CursorPosition
+
+		if From < 1 or To < 1 or From == To then
+			return nil
+		end
+
+		local Text = string.sub(Input.Text, math.min(From, To), math.max(From, To) - 1)
+
+		if Text == "" or #Text > MAX_PREFILL or string.find(Text, "[\n\r]") or Folding.isFolded(Text) then
+			return nil
+		end
+
+		return Text
+	end
+
+	local function open()
+		if not Open then
+			Anchor = caretAnchor()
+
+			local Prefill = selectedText()
+
+			Open = true
+			place()
+			paintCase()
+
+			if Prefill then
+				Field.Text = Prefill
+			end
+
+			recheck(true)
+
+			if Current > 0 then
+				goTo(Current)
+			end
+		end
+
+		Field:CaptureFocus()
+
+		-- Typing replaces the last search.
+		task.defer(function()
+			if Open and not Destroyed and Field:IsFocused() then
+				Field.CursorPosition = #Field.Text + 1
+				Field.SelectionStart = 1
+			end
+		end)
+	end
+
+	-- Closing leaves the current match selected in the code, ready to edit.
+	local function close()
+		if not Open then
+			return
+		end
+
+		Open = false
+
+		local Match = Matches[Current]
+
+		Bar.Visible = false
+		Field:ReleaseFocus()
+		draw()
+
+		if Match then
+			task.defer(function()
+				if Destroyed then
+					return
+				end
+
+				remap()
+
+				local Row = RowOf[Match.Line]
+
+				if not Row then
+					return
+				end
+
+				local Start = 0
+
+				for Before = 1, Row - 1 do
+					Start += #VisibleLines[Before] + 1
+				end
+
+				Start += Match.Col + 1
+
+				Input:CaptureFocus()
+				Input.CursorPosition = Start + Match.Length
+				Input.SelectionStart = Start
+			end)
+		end
+	end
+
+	------------------------------------------------------------ events
+
+	connect(Field:GetPropertyChangedSignal("Text"), function()
+		if Open and not Destroyed then
+			recheck(true)
+
+			if Current > 0 then
+				goTo(Current)
+			end
+		end
+	end)
+
+	connect(Field.FocusLost, function(Entered, Cause)
+		if Destroyed then
+			return
+		end
+
+		if Cause and Cause.KeyCode == Enum.KeyCode.Escape then
+			close()
+		elseif Entered and Open then
+			local Back = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
+				or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
+
+			step(if Back then -1 else 1)
+
+			-- Enter should not leave the box, so the next press goes on.
+			task.defer(function()
+				if Open and not Destroyed then
+					Field:CaptureFocus()
+				end
+			end)
+		end
+	end)
+
+	Previous.Activated:Connect(function()
+		step(-1)
+	end)
+
+	Next.Activated:Connect(function()
+		step(1)
+	end)
+
+	Case.Activated:Connect(function()
+		CaseSensitive = not CaseSensitive
+		paintCase()
+		recheck(true)
+
+		if Current > 0 then
+			goTo(Current)
+		end
+	end)
+
+	CloseButton.Activated:Connect(close)
+
+	-- Edits to the code, scrolling, resizing and tab switches keep the lights right.
+	connect(Input:GetPropertyChangedSignal("Text"), queue)
+	connect(Input:GetPropertyChangedSignal("TextSize"), function()
+		place()
+		draw()
+	end)
+	connect(Frame:GetPropertyChangedSignal("CanvasPosition"), draw)
+	connect(Frame:GetPropertyChangedSignal("AbsoluteSize"), function()
+		place()
+		draw()
+	end)
+	connect(Frame:GetPropertyChangedSignal("Position"), place)
+	connect(Frame:GetPropertyChangedSignal("Size"), place)
+	connect(Frame:GetPropertyChangedSignal("Visible"), function()
+		place()
+		draw()
+	end)
+	connect(Console:GetPropertyChangedSignal("AbsoluteSize"), place)
+
+	paintCase()
+
+	------------------------------------------------------------ what the editor gets
+
+	local Search = {}
+
+	-- Opens the bar, or puts the cursor back in it when it is already open.
+	function Search:Open()
+		if not Destroyed then
+			open()
+		end
+	end
+
+	function Search:Close()
+		close()
+	end
+
+	function Search:Toggle()
+		if Open then
+			close()
+		else
+			Search:Open()
+		end
+	end
+
+	function Search:IsOpen()
+		return Open
+	end
+
+	function Search:Destroy()
+		Destroyed = true
+		Open = false
+
+		for _, Connection in Connections do
+			Connection:Disconnect()
+		end
+
+		table.clear(Connections)
+		Bar:Destroy() -- the match lights belong to the editor frame and go with it
+	end
+
+	return Search
+end
+
+return SearchBar
