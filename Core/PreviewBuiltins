@@ -540,7 +540,8 @@ function B.super(owner, self, name)
 end
 
 ------------------------------------------------------------ operators
-local OPERATORS = { ["+"] = "add", ["-"] = "sub", ["*"] = "mul", ["/"] = "truediv", ["//"] = "floordiv", ["%"] = "mod", ["**"] = "pow" }
+local OPERATORS = { ["+"] = "add", ["-"] = "sub", ["*"] = "mul", ["/"] = "truediv", ["//"] = "floordiv", ["%"] = "mod", ["**"] = "pow",
+	["&"] = "and", ["|"] = "or", ["^"] = "xor", ["<<"] = "lshift", [">>"] = "rshift" }
 local COMPARISONS = { ["<"] = { "__lt__", "__gt__" }, ["<="] = { "__le__", "__ge__" } }
 
 local function methodOf(value, name)
@@ -581,6 +582,129 @@ function B.abs(value)
 	local method = methodOf(value, "__abs__")
 	if method then return method(value) end
 	return Numbers.abs(value)
+end
+
+------------------------------------------------------------ shared with Run
+-- Methods of built-in types and the less common operators come from the Interpreter, so the
+-- preview behaves like Run.
+local bridge
+local function host()
+	if not bridge then bridge = require(TranslationModule.Interpreter).bridge() end
+	return bridge
+end
+
+local function guard(f, ...)
+	local results = table.pack(pcall(f, ...))
+	if not results[1] then
+		local problem = results[2]
+		if type(problem) == "table" and problem.py then error(problem.message, 0) end
+		error(problem, 0)
+	end
+	if results[2] == py.NONE then return nil end
+	return table.unpack(results, 2, results.n)
+end
+
+-- Library objects (Counter, deque, StringIO, a module) and Roblox instances, but not the script's own.
+function B.isForeign(value)
+	if typeof(value) == "Instance" then return true end
+	if type(value) ~= "table" then return false end
+	if py.subtypes[value] or rawget(value, "__ismodule") then return true end
+	local meta = getmetatable(value)
+	return meta ~= nil and meta.__pyclass ~= nil and classes[meta.__pyclass] == nil
+end
+
+-- str, numbers, list, tuple, set and dict values (and dict itself, for dict.fromkeys).
+function B.isBuiltinValue(value)
+	if typeof(value) ~= "Instance" and B.isForeign(value) then return true end
+	if type(value) == "string" or Numbers.isNumeric(value) or value == builtins.dict then return true end
+	if type(value) ~= "table" then return false end
+	local meta = getmetatable(value)
+	if meta == nil or meta.__pyclass then return false end
+	return py.isDict(value) or py.isTuple(value) or meta == py.SetMeta or builtins.isinstance(value, builtins.list)
+end
+
+-- Calls a function the way Run would, including ones that take (arguments, keywords).
+function B.invoke(f, ...)
+	-- The script's own classes and callable objects are called directly.
+	if type(f) == "table" and not rawget(f, "__isclass") then return f(...) end
+	return guard(host().call, f, table.pack(...), {})
+end
+
+function B.builtinMethod(object, name, ...)
+	return B.invoke(guard(host().attribute, object, name), ...)
+end
+
+function B.module(name)
+	return guard(host().import, name)
+end
+
+function B.from(name, member)
+	return guard(host().attribute, B.module(name), member)
+end
+
+function B.getItem(object, key)
+	return guard(host().getItem, object, key)
+end
+
+function B.equal(a, b)
+	return guard(host().equal, a, b)
+end
+
+-- A method used as a value, such as key=d.get
+function B.attr(object, name)
+	if not B.isBuiltinValue(object) then return object[name] end
+	local value = guard(host().attribute, object, name)
+	if type(value) ~= "function" or (type(object) == "table" and rawget(object, "__ismodule")) then return value end
+	return function(...) return B.invoke(value, ...) end
+end
+
+-- str.upper, list.append and so on, with the receiver as the first argument.
+function B.unbound(name)
+	return function(object, ...) return B.builtinMethod(object, name, ...) end
+end
+
+function B.operate(op, a, b, inPlace)
+	return guard(host().binary, op, a, b, inPlace)
+end
+
+function B.bitwise(op, a, b, inPlace)
+	local name = OPERATORS[op]
+	if inPlace then
+		local method = methodOf(a, "__i" .. name .. "__")
+		if method then return method(a, b) end
+	end
+	if methodOf(a, "__" .. name .. "__") or methodOf(b, "__r" .. name .. "__") then return B.binary(op, a, b) end
+	return B.operate(op, a, b, inPlace)
+end
+
+function B.invert(value)
+	local method = methodOf(value, "__invert__")
+	if method then return method(value) end
+	if not Numbers.isNumeric(value) or Numbers.isFloat(value) then
+		fail("TypeError: bad operand type for unary ~: '" .. tostring(B.nameOf(B.type(value))) .. "'")
+	end
+	return Numbers.arithmetic("-", Numbers.negate(value), 1)
+end
+
+-- a, *middle, z = value
+function B.unpackStarred(value, before, after)
+	local all = items(value)
+	local extra = #all - before - after
+	if extra < 0 then fail("ValueError: not enough values to unpack") end
+	local result = {}
+	for i = 1, before do result[i] = py.load(all[i]) end
+	result[before + 1] = py.newList(table.move(all, before + 1, before + extra, 1, {}))
+	for i = 1, after do result[before + 1 + i] = py.load(all[before + extra + i]) end
+	return table.unpack(result, 1, before + 1 + after)
+end
+
+function B.setSlice(object, a, b, c, value, deleting)
+	local meta = type(object) == "table" and getmetatable(object)
+	if meta and meta.__pyclass then
+		if deleting then meta.__pydelitem(object, B.slice(a, b, c)) else meta.__pysetitem(object, B.slice(a, b, c), value) end
+		return
+	end
+	guard(host().spliceSlice, object, a, b, c, value, deleting)
 end
 
 ------------------------------------------------------------ *, ** inside literals
@@ -735,7 +859,9 @@ function B.callEx(f, keywords, ...)
 		return result
 	end
 	if keywords.n == 0 then return f(...) end
-	return fail("TypeError: keyword arguments are not supported by this function")
+	local named = {}
+	for i = 1, keywords.n do named[keywords.names[i]] = py.store(keywords.values[i]) end
+	return guard(host().call, f, table.pack(...), named)
 end
 
 function B.split(text, sep, maxsplit)
@@ -814,7 +940,8 @@ function B.method(plain, object, name, keywords, ...)
 		for i = 1, keywords.n do py.dictSet(object, keywords.names[i], keywords.values[i]) end
 		return nil
 	end
-	return B.callEx(object[name], keywords, ...)
+	local method = if B.isBuiltinValue(object) then guard(host().attribute, object, name) else object[name]
+	return B.callEx(method, keywords, ...)
 end
 
 ------------------------------------------------------------ generators
@@ -996,9 +1123,13 @@ function B.hash(value)
 end
 
 local Slice = B.newClass("slice")
-Slice.__init__ = function(self, a, b, c)
-	if b == nil and c == nil then a, b = nil, a end
+Slice.__init__ = function(self, ...)
+	local a, b, c = ...
+	if select("#", ...) == 1 then a, b = nil, a end
 	self.start, self.stop, self.step = a, b, c
+end
+Slice.__repr__ = function(self)
+	return "slice(" .. B.repr(self.start) .. ", " .. B.repr(self.stop) .. ", " .. B.repr(self.step) .. ")"
 end
 B.slice = Slice
 function B.isSlice(value)
@@ -1035,6 +1166,12 @@ for _, pair in {
 	exceptions[pair[1]] = B.newClass(pair[1], exceptions[pair[2]])
 end
 for name, class in exceptions do B[name] = class end
+-- Python shows a KeyError's key with its quotes.
+exceptions.KeyError.__str__ = function(self)
+	local args = self.args
+	if #args == 1 then return B.repr(py.load(args[1])) end
+	return if #args == 0 then "" else builtins.str(args)
+end
 
 local function isException(value)
 	local meta = type(value) == "table" and getmetatable(value)
@@ -1044,14 +1181,25 @@ end
 -- What an except block receives: errors from the runtime are "Name: text" strings.
 function B.caught(problem)
 	if isException(problem) then return problem end
+	if type(problem) == "table" and problem.py then problem = problem.message end
 	local message = string.gsub(tostring(problem), "^[^\n]-:%d+: ", "")
 	local name, rest = string.match(message, "^(%a+): (.*)$")
+	if name == "KeyError" then rest = string.match(rest, "^'(.*)'$") or rest end
 	if name and exceptions[name] then return exceptions[name](rest) end
+	-- A library's own error class, such as json.JSONDecodeError.
+	if name == "JSONDecodeError" then
+		local exception = exceptions.ValueError(rest)
+		exception.__libraryName = name
+		return exception
+	end
 	if exceptions[message] then return exceptions[message]() end
 	return exceptions.RuntimeError(message)
 end
 
 function B.matches(exception, spec)
+	if type(spec) == "table" and rawget(spec, "__isclass") then
+		return B.getattr(exception, "__libraryName", nil) == spec.name
+	end
 	return builtins.isinstance(exception, spec)
 end
 
@@ -1065,7 +1213,12 @@ end
 
 ------------------------------------------------------------ with and open()
 function B.enter(manager)
-	local enter, leave = manager.__enter__, manager.__exit__
+	local enter, leave
+	if B.isForeign(manager) then
+		enter, leave = B.attr(manager, "__enter__"), B.attr(manager, "__exit__")
+	else
+		enter, leave = manager.__enter__, manager.__exit__
+	end
 	if not enter or not leave then fail("TypeError: object does not support the context manager protocol") end
 	return enter(), leave
 end
