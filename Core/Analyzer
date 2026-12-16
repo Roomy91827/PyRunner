@@ -135,6 +135,7 @@ function Analyzer.analyze(module, diagnostics)
 		result.signatures[node] = signature
 		local params = table.clone(node.params)
 		table.insert(params, node.vararg)
+		table.insert(params, node.kwarg)
 		for _, param in params do
 			bind(scope, param.id, param).isParam = true
 			result.binding[param] = scope.bindings[param.id]
@@ -198,7 +199,7 @@ function Analyzer.analyze(module, diagnostics)
 				end
 			end
 			return
-		elseif kind == "ListComp" or kind == "GeneratorExp" then
+		elseif kind == "ListComp" or kind == "GeneratorExp" or kind == "SetComp" or kind == "DictComp" then
 			local compScope = newScope(node, "comprehension", scope)
 			for _, target in node.targets do
 				eachName(target, function(name)
@@ -210,7 +211,12 @@ function Analyzer.analyze(module, diagnostics)
 			collect(scope, node.iter)
 
 			-- The element and filters can access the comprehension variable.
-			collect(compScope, node.element)
+			if kind == "DictComp" then
+				collect(compScope, node.key)
+				collect(compScope, node.value)
+			else
+				collect(compScope, node.element)
+			end
 			for _, filter in node.filters do
 				collect(compScope, filter)
 			end
@@ -441,7 +447,7 @@ function Analyzer.analyze(module, diagnostics)
 					visit(scope, statement.value)
 				end
 			end
-		elseif kind == "ListComp" or kind == "GeneratorExp" then
+		elseif kind == "ListComp" or kind == "GeneratorExp" or kind == "SetComp" or kind == "DictComp" then
 			-- The iterable is evaluated outside the comprehension scope.
 			visit(scope, node.iter)
 
@@ -452,7 +458,12 @@ function Analyzer.analyze(module, diagnostics)
 				end)
 			end
 
-			visit(compScope, node.element)
+			if kind == "DictComp" then
+				visit(compScope, node.key)
+				visit(compScope, node.value)
+			else
+				visit(compScope, node.element)
+			end
 			for _, filter in node.filters do
 				visit(compScope, filter)
 			end
