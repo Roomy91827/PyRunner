@@ -418,7 +418,7 @@ function _.enumerate(value, start)
 	local result = {}
 
 	for index, item in Runtime.enum(value, start) do
-		table.insert(result, Runtime.newList({ n = 2, index, item }))
+		table.insert(result, Runtime.newTuple({ n = 2, index, item }))
 	end
 
 	return Runtime.newList(result)
