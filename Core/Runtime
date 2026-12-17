@@ -600,6 +600,10 @@ function py.mul(a, b)
 		a, b = b, a
 	end
 	if type(b) == "number" then
+		-- string.rep and numeric loops would silently round a fractional count.
+		if b % 1 ~= 0 and (type(a) == "string" or isTuple(a) or isList(a)) then
+			fail("TypeError: can't multiply sequence by non-int of type 'float'")
+		end
 		if type(a) == "string" then
 			return string.rep(a, math.max(b, 0))
 		elseif getmetatable(a) == ListMeta or isList(a) then
