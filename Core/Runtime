@@ -625,7 +625,8 @@ function py.mul(a, b)
 		if Numbers.isFloat(b) then
 			fail("TypeError: can't multiply sequence by non-int of type 'float'")
 		elseif Numbers.isBig(b) then
-			if Numbers.compare(b, 0) == 1 then
+			-- An empty sequence repeats to an empty sequence, whatever the count.
+			if Numbers.compare(b, 0) == 1 and #a > 0 then
 				fail("MemoryError: result is too large")
 			end
 			b = 0
@@ -663,15 +664,18 @@ function py.mul(a, b)
 	end
 	if type(b) == "number" then
 		if type(a) == "string" then
+			if #a == 0 then return "" end
 			return string.rep(a, math.max(b, 0))
 		elseif getmetatable(a) == ListMeta or isList(a) then
 			local result = {}
+			if #a == 0 then return py.newList(result) end
 			for _ = 1, b do
 				table.move(a, 1, #a, #result + 1, result)
 			end
 			return py.newList(result)
 		elseif isTuple(a) then
 			local result = {}
+			if #a == 0 then return py.newTuple(result) end
 			for _ = 1, b do
 				table.move(a, 1, #a, #result + 1, result)
 			end
