@@ -4335,6 +4335,41 @@ end
 function Interpreter.start(source, options)
 	local S = newState(options)
 	local handle = {}
+
+	-- require(): modules run once per cache. Without a shared cache, that is once per run.
+	local cache, children = options.requireCache or {}, {}
+	S.globals.require = function(target)
+		if typeof(target) ~= "Instance" or not target:IsA("ModuleScript") then
+			error("TypeError: require() needs a ModuleScript (asset IDs are not allowed)", 0)
+		end
+		local entry = cache[target]
+		if not entry then
+			entry = {}
+			cache[target] = entry
+			local copy = target:FindFirstChild("PyRunnerSource")
+			if copy then
+				local settings = table.clone(options)
+				settings.requireCache, settings.variables = cache, { script = target }
+				settings.onScope = function(vars) entry.value = { __ismodule = true, attrs = vars } end
+				settings.onDone = function(ok, message) entry.done, entry.problem = true, not ok and message end
+				table.insert(children, Interpreter.start(copy.Value, settings))
+			elseif target:HasTag("PyRunner") then
+				entry.done, entry.problem = true, "no code copy; mark it again with the PyRunner plugin"
+			else
+				local ok, result = pcall(require, target)
+				entry.done, entry.problem = true, not ok and tostring(result)
+				entry.value = if type(result) == "table" then { __ismodule = true, attrs = result } else result
+			end
+		elseif not entry.done then
+			error("ImportError: circular or unfinished require of " .. target.Name, 0)
+		end
+		while not entry.done do task.wait() end
+		if entry.problem then
+			cache[target] = nil
+			error("ImportError: " .. target.Name .. ": " .. entry.problem, 0)
+		end
+		return entry.value
+	end
 	function handle:Stop() S.stopped = true end
 
 	local main
@@ -4342,6 +4377,9 @@ function Interpreter.start(source, options)
 	-- Stop(), then also disconnect every connection and cancel every thread the program made.
 	function handle:Kill()
 		S.stopped, S.killed = true, true
+		if not options.requireCache then
+			for _, child in children do child:Kill() end
+		end
 		if main and coroutine.status(main) == "suspended" then pcall(task.cancel, main) end
 		for _, item in S.resources do
 			if typeof(item) == "RBXScriptConnection" then
