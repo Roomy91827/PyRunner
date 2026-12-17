@@ -581,10 +581,14 @@ function py.add(a, b)
 	return a + b
 end
 
--- `+=` : extends a list in place, otherwise the same as `+`.
+-- `+=` : extends a list in place with any iterable, otherwise the same as `+`.
 function py.iadd(a, b)
-	if (getmetatable(a) == ListMeta or isList(a)) and type(b) == "table" then
-		table.move(b, 1, #b, #a + 1, a)
+	if getmetatable(a) == ListMeta or isList(a) then
+		-- `a += a` must walk a copy, or it would chase its own growth forever.
+		local source = if rawequal(a, b) then table.clone(a) else b
+		for _, item in py.iter(source) do
+			table.insert(a, py.store(item))
+		end
 		return a
 	end
 	return py.add(a, b)
