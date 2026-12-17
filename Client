@@ -92,7 +92,49 @@ local refreshTabStates = function() end
 -- Assigned in the WINDOW RESIZING section; hides the resize edge indicators.
 local hideEdgeStrips = function() end
 
-local function newSession(Code, ExistingOutput)
+-- Assigned in the RESPONSIVE LAYOUT section; places the whole window again.
+local refreshLayout = function() end
+
+-- Assigned after Write; prints a status line in the tab in front.
+local writeNotice = function() end
+
+-- The sidebar file tree. Files live in memory only (the project runs on the
+-- client) and every tab shows one file. Its callbacks are filled in by the
+-- TABS section.
+local FileExplorer = require(PythonTerminal:WaitForChild("FileExplorer"))
+
+local openFile = function() end
+local closeFileTab = function() end
+local fileRenamed = function() end
+
+local Explorer = FileExplorer.new(ConsoleFrame, {
+	open = function(Node)
+		openFile(Node)
+	end,
+	closeTab = function(Node)
+		closeFileTab(Node)
+	end,
+	renamed = function(Node)
+		fileRenamed(Node)
+	end,
+	relayout = function()
+		refreshLayout()
+	end,
+	activeNode = function()
+		return Active and Active.File
+	end,
+	running = function(Node)
+		return Node.Session ~= nil and Node.Session.Current ~= nil
+	end,
+	keysEnabled = function()
+		return MainFrame.Visible and ConsoleFrame.Visible
+	end,
+	notify = function(Text)
+		writeNotice(Text)
+	end,
+})
+
+local function newSession(Code, ExistingOutput, File)
 	local Frame = ExistingOutput or OutputPrototype:Clone()
 	local Layout = Frame:WaitForChild("UIListLayout")
 
@@ -133,10 +175,14 @@ local function newSession(Code, ExistingOutput)
 	Frame2.Visible = false
 	Frame2.Parent = ConsoleFrame
 
+	-- Every tab shows one file of the explorer; a tab opened blank gets a new one.
+	File = File or Explorer:CreateFile(Code or "")
+
 	local Session = {
 		Editor = CodeEditor.new(Frame2, PythonTerminal, Code),
 		Number = Number,
-		Title = "Tab " .. Number,
+		File = File,
+		Title = File.Name,
 
 		Output = Frame,
 		OutputLayout = Layout,
@@ -155,6 +201,7 @@ local function newSession(Code, ExistingOutput)
 	}
 
 	table.insert(Sessions, Session)
+	File.Session = Session
 
 	return Session
 end
@@ -219,6 +266,10 @@ local function Write(Text, Kind, Session)
 	end
 
 	scrollToEnd(Session)
+end
+
+writeNotice = function(Text)
+	Write(Text, "status")
 end
 
 local function ClearOutputLines(Session)
@@ -533,6 +584,19 @@ table.insert(ServiceConnections, UserInputService.InputBegan:Connect(function(Ke
 	end
 end))
 
+-- Ctrl+B shows or hides the explorer, as in VS Code.
+table.insert(ServiceConnections, UserInputService.InputBegan:Connect(function(Key)
+	if Key.KeyCode ~= Enum.KeyCode.B or not MainFrame.Visible or not ConsoleFrame.Visible then
+		return
+	end
+
+	if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl)
+		or UserInputService:IsKeyDown(Enum.KeyCode.RightControl) then
+
+		Explorer:ToggleOpen()
+	end
+end))
+
 ----------------------------------------------------------------
 -- PYTHON SYNTAX HIGHLIGHTING
 ----------------------------------------------------------------
@@ -834,6 +898,9 @@ local function applyTextScale()
 	Find.TextSize = UISize
 	StatusLabel.TextSize = StatusSize
 
+	-- The explorer's rows follow the editor's text.
+	Explorer:SetTextSize(BodySize)
+
 	-- Every tab keeps its output at the same size, visible or not.
 	for _, Session in Sessions do
 		Session.Editor:SetTextSize(BodySize)
@@ -895,7 +962,8 @@ local function applyOutputLayout()
 	)
 	local Strip = if ConsoleSize.Y > 0 then StripPixels / ConsoleSize.Y else 0
 
-	local Side = 0
+	-- The explorer sits on the left; the editor panes share what is left of the width.
+	local Side = Explorer:Layout(ConsoleSize, EditorHeight)
 
 	for _, Session in Sessions do
 		local Slot = table.find(Panes, Session)
@@ -937,7 +1005,7 @@ local function applyOutputLayout()
 	OptionsFrame.Position = UDim2.new(0.5, 0, EditorHeight, 0)
 end
 
-local function refreshLayout()
+refreshLayout = function()
 	applyWindowLayout()
 	applyTextScale()
 	applyOutputLayout()
@@ -1111,9 +1179,12 @@ local function beginRenameTab(Session, TitleButton)
 			local NewTitle = string.match(RenameBox.Text, "^%s*(.-)%s*$")
 			if NewTitle and NewTitle ~= "" then
 
-				Session.Title = NewTitle
-				TitleButton.Text = NewTitle
-				applyOutputLayout()
+				-- The name belongs to the file; the explorer checks it and updates the tab.
+				local Final, Reason = Explorer:Rename(Session.File, NewTitle)
+
+				if not Final and Reason then
+					Write(Reason, "status", Session)
+				end
 
 			end
 		end
@@ -1217,6 +1288,8 @@ refreshTabStates = function()
 
 	NewTab.BackgroundColor3 = TAB_COLORS.idle
 	NewTab.TextColor3 = if #Sessions >= MAX_TABS then TAB_COLORS.disabled else TAB_COLORS.text
+
+	Explorer:Paint()
 end
 
 layoutTabs = function()
@@ -1301,6 +1374,8 @@ activateSession = function(Session)
 		Session.Dirty = false
 		scrollToEnd(Session)
 	end
+
+	Explorer:Reveal(Session.File)
 end
 
 closeSession = function(Session)
@@ -1312,6 +1387,10 @@ closeSession = function(Session)
 
 	local WasActive = Session == Active
 	local WasLast = #Sessions == 1
+
+	-- The file keeps what was typed, so closing a tab never loses code.
+	local File = Session.File
+	local Text = Folding.expand(Session.Editor:GetText())
 
 
 	-- Stop this tab's program, and only this tab's.
@@ -1331,6 +1410,10 @@ closeSession = function(Session)
 	Session.Output:Destroy()
 	Session.Editor:Destroy()
 
+	if File then
+		Explorer:Detach(File, Text, WasLast)
+	end
+
 	if Session.Header then
 		Session.Header:Destroy()
 	end
@@ -1349,7 +1432,8 @@ closeSession = function(Session)
 		-- The last tab closing closes the window. A fresh tab waits for the next time it opens.
 		Active = nil
 
-		local Fresh = newSession("")
+		-- The last tab closing closes the window; the window reopens on the same file.
+		local Fresh = newSession(Text, nil, File)
 		attachTab(Fresh)
 		writeBanner(Fresh)
 		activateSession(Fresh)
@@ -1377,6 +1461,64 @@ local function openTab()
 	activateSession(Session)
 
 	refreshLayout()
+end
+
+-- Shows a file from the explorer: its tab comes to the front, or it opens in a new one.
+openFile = function(Node)
+	local Existing = Node.Session
+
+	if Existing and not Existing.Closed then
+		activateSession(Existing)
+		return
+	end
+
+	if #Sessions >= MAX_TABS then
+		Write("Twelve tabs is the most. Close one first.", "status")
+		return
+	end
+
+	local Session = newSession(Node.Text, nil, Node)
+
+	attachTab(Session)
+	writeBanner(Session)
+	activateSession(Session)
+
+	refreshLayout()
+end
+
+-- The file was deleted in the explorer: its tab goes with it.
+closeFileTab = function(Node)
+	local Session = Node.Session
+
+	if not Session or Session.Closed then
+		return
+	end
+
+	-- Deleting the only open file keeps the window open on a blank new file.
+	if #Sessions == 1 then
+		local Blank = newSession("")
+
+		attachTab(Blank)
+		writeBanner(Blank)
+		activateSession(Blank)
+	end
+
+	closeSession(Session)
+end
+
+-- The file was renamed in the explorer: its tab shows the new name.
+fileRenamed = function(Node)
+	local Session = Node.Session
+
+	if Session and not Session.Closed then
+		Session.Title = Node.Name
+
+		if Session.TitleButton then
+			Session.TitleButton.Text = Node.Name
+		end
+
+		applyOutputLayout()
+	end
 end
 
 -- Puts another tab beside the focused one, opening a new tab if all are on screen.
@@ -1706,6 +1848,7 @@ do
 			Connection:Disconnect()
 		end
 
+		Explorer:Destroy()
 		PythonTerminal:Destroy() -- takes this script and every GUI connection with it
 	end)
 
