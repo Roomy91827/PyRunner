@@ -134,6 +134,12 @@ local Explorer = FileExplorer.new(ConsoleFrame, {
 	end,
 })
 
+-- Assigned in the EXECUTION section; handles typing into an output box.
+local onTyped
+
+-- Assigned in the OUTPUT section; sizes an output box to its text.
+local fitHeight
+
 local function newSession(Code, ExistingOutput, File)
 	local Frame = ExistingOutput or OutputPrototype:Clone()
 	local Layout = Frame:WaitForChild("UIListLayout")
@@ -145,6 +151,7 @@ local function newSession(Code, ExistingOutput, File)
 	assert(Template, "Output needs at least one TextLabel to use as a template.")
 
 	Template.Visible = false
+	Template.RichText = false
 
 	-- Long lines wrap inside the output box instead of running past its edge, and
 	-- read from the left like a terminal. Every line is a clone of this template.
@@ -178,6 +185,37 @@ local function newSession(Code, ExistingOutput, File)
 	-- Every tab shows one file of the explorer; a tab opened blank gets a new one.
 	File = File or Explorer:CreateFile(Code or "")
 
+	-- The whole output is one TextBox, so it can be selected across lines like
+	-- the editor. A label on top of it draws the same text in colour.
+	local View = Template:Clone()
+	View.Name = "OutputText"
+	View.Visible = true
+	View.Text = ""
+	View.PlaceholderText = ""
+	View.MultiLine = true
+	View.ClearTextOnFocus = false
+	View.TextEditable = false
+	View.TextYAlignment = Enum.TextYAlignment.Top
+	View.TextColor3 = COLORS.output -- drawn too, so the selection highlight shows
+
+	local Colored = Instance.new("TextLabel")
+	Colored.Name = "Colors"
+	Colored.BackgroundTransparency = 1
+	Colored.Size = UDim2.fromScale(1, 1)
+	Colored.FontFace = View.FontFace
+	Colored.TextSize = View.TextSize
+	Colored.LineHeight = View.LineHeight
+	Colored.TextWrapped = true
+	Colored.TextXAlignment = Enum.TextXAlignment.Left
+	Colored.TextYAlignment = Enum.TextYAlignment.Top
+	Colored.RichText = true
+	Colored.TextColor3 = COLORS.output
+	Colored.Text = ""
+	Colored.ZIndex = View.ZIndex + 1
+	Colored.Parent = View
+	View.AutomaticSize = Enum.AutomaticSize.None
+	View.Parent = Frame
+
 	local Session = {
 		Editor = CodeEditor.new(Frame2, PythonTerminal, Code),
 		Number = Number,
@@ -187,9 +225,16 @@ local function newSession(Code, ExistingOutput, File)
 		Output = Frame,
 		OutputLayout = Layout,
 		Template = Template,
-		Lines = {},
-		Inputs = {}, -- input() lines still waiting for Enter -> their close function
-		Order = 0,
+		View = View,
+		Colored = Colored,
+		Lines = {}, -- { Text, Kind }
+		Length = 0, -- characters held in Lines
+		Waiting = {}, -- input() calls waiting for Enter, oldest first
+		Typed = "", -- what has been typed for the oldest one
+		Prefix = "", -- the part of the box that typing may not change
+		Rich = "", -- the coloured form of Lines
+		Setting = false,
+		RenderQueued = false,
 		ScrollQueued = false,
 		Dirty = false, -- output arrived while the tab was in the background
 
@@ -199,6 +244,26 @@ local function newSession(Code, ExistingOutput, File)
 		Handles = {}, -- every run of this tab, finished ones included
 		Closed = false,
 	}
+
+	View:GetPropertyChangedSignal("Text"):Connect(function()
+		onTyped(Session)
+	end)
+
+	-- Wrapping changes with the width, and a hidden box is measured when shown.
+	local Width = 0
+
+	View:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		if View.AbsoluteSize.X ~= Width then
+			Width = View.AbsoluteSize.X
+			fitHeight(Session)
+		end
+	end)
+
+	Frame:GetPropertyChangedSignal("Visible"):Connect(function()
+		if Frame.Visible then
+			fitHeight(Session)
+		end
+	end)
 
 	table.insert(Sessions, Session)
 	File.Session = Session
@@ -220,10 +285,93 @@ local function scrollToEnd(Session)
 			return
 		end
 
-		Session.Output.CanvasPosition = Vector2.new(
-			0,
-			math.max(0, Session.OutputLayout.AbsoluteContentSize.Y)
-		)
+		-- Past the end on purpose: the engine stops at the last line.
+		Session.Output.CanvasPosition = Vector2.new(0, 1000000)
+	end)
+end
+
+-- A TextBox draws only about 16,000 characters, so old lines are dropped.
+local MAX_LINES = 300
+local MAX_CHARS = 12000
+
+local ESCAPES = { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;", ['"'] = "&quot;", ["'"] = "&apos;" }
+
+local function escape(Text)
+	return (string.gsub(Text, "[&<>\"']", ESCAPES))
+end
+
+-- AutomaticSize stops a wrapped box at the height of the panel, which leaves
+-- nothing to scroll, so the height is measured: give the box room, read how
+-- tall the text is, then use that.
+fitHeight = function(Session)
+	local View = Session.View
+	local Width = View.Size.X.Scale
+
+	View.Size = UDim2.new(Width, 0, 0, 100000)
+	View.Size = UDim2.new(Width, 0, 0, View.TextBounds.Y)
+end
+
+-- Puts the typed answer after the output.
+local function showTyped(Session)
+	local Waiting = #Session.Waiting > 0
+
+	Session.Setting = true
+	Session.View.Text = Session.Prefix .. (if Waiting then Session.Typed else "")
+	Session.Setting = false
+
+	Session.Colored.Text = Session.Rich .. (if Waiting then escape(Session.Typed) else "")
+
+	fitHeight(Session)
+end
+
+-- Rebuilds the box from the lines.
+local function render(Session)
+	if Session.Closed then
+		return
+	end
+
+	local Plain, Rich = {}, {}
+	local Run, RunKind = {}, nil
+
+	local function flush()
+		if #Run > 0 then
+			local Color = COLORS[RunKind] or COLORS.output
+			table.insert(Rich, `<font color="#{Color:ToHex()}">{escape(table.concat(Run, "\n"))}</font>`)
+			table.clear(Run)
+		end
+	end
+
+	for _, Line in Session.Lines do
+		if Line.Kind ~= RunKind then
+			flush()
+			RunKind = Line.Kind
+		end
+
+		table.insert(Run, Line.Text)
+		table.insert(Plain, Line.Text)
+	end
+
+	flush()
+
+	local Break = if #Session.Waiting > 0 and #Plain > 0 then "\n" else ""
+	Session.Prefix = table.concat(Plain, "\n") .. Break
+	Session.Rich = table.concat(Rich, "\n") .. Break
+
+	showTyped(Session)
+end
+
+-- Many prints in one frame are drawn once.
+local function queueRender(Session)
+	if Session.RenderQueued then
+		return
+	end
+
+	Session.RenderQueued = true
+
+	task.defer(function()
+		Session.RenderQueued = false
+		render(Session)
+		scrollToEnd(Session)
 	end)
 end
 
@@ -235,37 +383,24 @@ local function Write(Text, Kind, Session)
 		return
 	end
 
-	Session.Order += 1
-
-	Text = tostring(Text)
+	Text = (string.gsub(string.gsub(tostring(Text), "\r", ""), "\t", "    "))
 
 	if #Text > 2000 then
 		Text = string.sub(Text, 1, 2000) .. " ...(truncated)"
 	end
 
-	local Label = Session.Template:Clone()
+	table.insert(Session.Lines, { Text = Text, Kind = Kind or "output" })
+	Session.Length += #Text + 1
 
-	Label.Name = "OutputLine"
-	Label.Visible = true
-	Label.LayoutOrder = Session.Order
-	Label.Text = Text == "" and " " or Text
-	Label.TextColor3 = COLORS[Kind] or COLORS.output
-	Label.TextTransparency = 1 - OutputAlpha
-
-	Label.Parent = Session.Output
-
-	table.insert(Session.Lines, Label)
-
-	if #Session.Lines > 300 then
-		local Oldest = table.remove(Session.Lines, 1)
-		Oldest:Destroy()
+	while #Session.Lines > MAX_LINES or (Session.Length > MAX_CHARS and #Session.Lines > 1) do
+		Session.Length -= #table.remove(Session.Lines, 1).Text + 1
 	end
 
 	if Session ~= Active then
 		Session.Dirty = true
 	end
 
-	scrollToEnd(Session)
+	queueRender(Session)
 end
 
 writeNotice = function(Text)
@@ -279,19 +414,9 @@ local function ClearOutputLines(Session)
 		return
 	end
 
-	-- A line that input() is still waiting on has to stay.
-	for Index = #Session.Lines, 1, -1 do
-		local Label = Session.Lines[Index]
-
-		if not Session.Inputs[Label] then
-			Label:Destroy()
-			table.remove(Session.Lines, Index)
-		end
-	end
-
-	if #Session.Lines == 0 then
-		Session.Order = 0
-	end
+	table.clear(Session.Lines)
+	Session.Length = 0
+	render(Session) -- a pending input() keeps what was typed
 	Session.Output.CanvasPosition = Vector2.zero
 end
 
@@ -316,65 +441,85 @@ Panes[1] = Active
 -- to remember its own handle, so tabs can never share variables and one tab
 -- can keep running while another is in front.
 
-local function CancelInputs(Session)
-	for _, Close in table.clone(Session.Inputs) do
-		Close()
-	end
+local function endInput(Session)
+	Session.Typed = ""
+	Session.View.TextEditable = false
+	Session.View:ReleaseFocus()
 end
 
--- Shows the prompt, then adds an empty line under it for input() to read from.
+local function CancelInputs(Session)
+	if #Session.Waiting == 0 then
+		return
+	end
+
+	table.clear(Session.Waiting)
+	endInput(Session)
+	render(Session)
+end
+
+local function focusInput(Session)
+	task.defer(function()
+		if #Session.Waiting > 0 and not Session.Closed and Session == Active then
+			Session.View:CaptureFocus()
+			Session.View.CursorPosition = #Session.View.Text + 1
+		end
+	end)
+end
+
+-- Typing lands at the end of the box. Enter arrives as a new line.
+onTyped = function(Session)
+	if Session.Setting or #Session.Waiting == 0 then
+		return
+	end
+
+	local Text = Session.View.Text
+	local Prefix = Session.Prefix
+
+	-- An edit inside the earlier output is undone.
+	if string.sub(Text, 1, #Prefix) ~= Prefix then
+		showTyped(Session)
+		Session.View.CursorPosition = #Session.View.Text + 1
+		return
+	end
+
+	local Typed = string.sub(Text, #Prefix + 1)
+
+	if not string.find(Typed, "[\r\n]") then
+		Session.Typed = string.gsub(Typed, "\t", "    ")
+		showTyped(Session)
+		return
+	end
+
+	local Answer = string.gsub(Typed, "[\r\n]", "")
+	local Submit = table.remove(Session.Waiting, 1)
+
+	endInput(Session)
+	Write(Answer, "output", Session) -- the answer stays on the screen
+	render(Session)
+
+	if #Session.Waiting > 0 then
+		Session.View.TextEditable = true
+		focusInput(Session)
+	else
+		setStatus(Session, "Running...")
+	end
+
+	Submit(Answer)
+end
+
+-- Shows the prompt and lets input() read the line under it.
 local function AskInput(Session, Prompt, Submit)
 	if Prompt ~= "" then
 		Write(Prompt, "output", Session)
 	end
 
-	Write("", "output", Session)
-
-	local Label = Session.Lines[#Session.Lines]
-	Label.Name = "InputLine"
-	Label.ClearTextOnFocus = false
-	Label.TextEditable = true
-	Label.Active = true
-	Label.PlaceholderText = "type here, then press Enter"
-	Label.Text = ""
-
-	local Connections = {}
-
-	local function Close()
-		Session.Inputs[Label] = nil
-
-		for _, Connection in Connections do
-			Connection:Disconnect()
-		end
-
-		Label.TextEditable = false
-		Label:ReleaseFocus()
-
-		-- An empty answer leaves a blank line, not the hint.
-		Label.PlaceholderText = " "
-	end
-
-	Session.Inputs[Label] = Close
-
-	table.insert(Connections, Label.FocusLost:Connect(function(EnterPressed)
-		if not EnterPressed then
-			return
-		end
-
-		local Answer = Label.Text
-		Close()
-		setStatus(Session, "Running...")
-		Submit(Answer)
-	end))
+	table.insert(Session.Waiting, Submit)
+	Session.View.TextEditable = true
+	render(Session)
+	scrollToEnd(Session)
 
 	setStatus(Session, "Waiting for input...")
-
-	task.defer(function()
-		if Session.Inputs[Label] and Session == Active then
-			Label:CaptureFocus()
-			Label.CursorPosition = #Label.Text + 1
-		end
-	end)
+	focusInput(Session)
 end
 
 local function StopProgram(Session)
@@ -523,6 +668,9 @@ View.Activated:Connect(function()
 		if Active then
 			RunProgram(Active)
 		end
+	end, function()
+		-- Button text and code text, the same sizes as the main window's.
+		return Run.TextSize, Active and Active.Editor.Input.TextSize or Run.TextSize
 	end)
 end)
 
@@ -846,7 +994,7 @@ local function applyTextScale()
 	-- Title bar and toolbar share one size: the largest that fits every label.
 	local UISize = math.floor(RowHeight * ROW_TEXT_RATIO)
 
-	for _, Button in { Run, Stop, Clear, ClearOutput, Split, Find } do
+	for _, Button in { Run, Stop, Clear, ClearOutput, Split, Find, View } do
 		UISize = fitTextSize(
 			Button.Text,
 			Button.FontFace,
@@ -896,6 +1044,7 @@ local function applyTextScale()
 	ClearOutput.TextSize = UISize
 	Split.TextSize = UISize
 	Find.TextSize = UISize
+	View.TextSize = UISize
 	StatusLabel.TextSize = StatusSize
 
 	-- The explorer's rows follow the editor's text.
@@ -904,16 +1053,11 @@ local function applyTextScale()
 	-- Every tab keeps its output at the same size, visible or not.
 	for _, Session in Sessions do
 		Session.Editor:SetTextSize(BodySize)
-		Session.Template.TextSize = BodySize
-
-		for _, Child in Session.Output:GetChildren() do
-			-- The lines are TextBoxes (an input() line has to be typed into), named
-			-- OutputLine, or InputLine once input() has claimed one.
-			if Child:IsA("TextBox") and (Child.Name == "OutputLine" or Child.Name == "InputLine") then
-				Child.TextSize = BodySize
-				Child.TextTransparency = 1 - OutputAlpha
-			end
-		end
+		Session.View.TextSize = BodySize
+		Session.Colored.TextSize = BodySize
+		fitHeight(Session)
+		Session.Colored.TextTransparency = 1 - OutputAlpha
+		Session.View.TextTransparency = 1 - OutputAlpha
 	end
 end
 
@@ -944,13 +1088,8 @@ local function applyOutputLayout()
 		Session.Output.Size = UDim2.new(1, 0, OutputHeight, 0)
 		Session.Output.Visible = Session == Active and OutputAlpha > 0
 
-		Session.Template.TextTransparency = TextAlpha
-
-		for _, Child in Session.Output:GetChildren() do
-			if Child:IsA("TextBox") and (Child.Name == "OutputLine" or Child.Name == "InputLine") then
-				Child.TextTransparency = TextAlpha
-			end
-		end
+		Session.Colored.TextTransparency = TextAlpha
+		Session.View.TextTransparency = TextAlpha
 	end
 
 	-- Visible tabs share the editor area; with more than one, each gets a title strip.
@@ -1411,7 +1550,7 @@ closeSession = function(Session)
 	Session.Editor:Destroy()
 
 	if File then
-		Explorer:Detach(File, Text, WasLast)
+		Explorer:Detach(File, Text)
 	end
 
 	if Session.Header then
