@@ -1,4 +1,4 @@
--- Interpreter: the one execution engine. It executes the AST directly, so it works on the client
+	-- Interpreter: the one execution engine. It executes the AST directly, so it works on the client
 -- and the server without loadstring. User code only sees the globals defined below (Roblox
 -- globals such as game and Instance are exposed on purpose; require and loadstring are not).
 local AST = require(script.Parent.AST)
@@ -2624,7 +2624,9 @@ local function newState(options)
 				table.insert(out, string.format("%" .. flags .. width .. precision .. (if integral then "d" else kind), number))
 			end
 		end
-		if list and used < #list then fail("TypeError: not all arguments converted during string formatting") end
+		-- A single value that no specifier used is an error too, unless it is a mapping or a list.
+		local unused = if list then used < #list else used == 0 and not (py.isDict(values) or isList(values))
+		if unused then fail("TypeError: not all arguments converted during string formatting") end
 		table.insert(out, string.sub(template, at))
 		local result = table.concat(out)
 		sized(#result, MAX_TEXT)
@@ -3117,6 +3119,8 @@ local function newState(options)
 				local made = custom.unary("-", v)
 				if made ~= nil then return made end
 			end
+			local roblox = typeof(v)
+			if roblox == "Vector3" or roblox == "Vector2" or roblox == "vector" or roblox == "UDim" or roblox == "UDim2" then return -v end
 			if not isNumeric(v) then fail("TypeError: bad operand type for unary -") end
 			return Numbers.negate(v)
 		elseif k == "Positive" then
