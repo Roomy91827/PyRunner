@@ -596,14 +596,32 @@ end
 
 -- `*` : also repeats strings and lists.
 function py.mul(a, b)
-	if type(a) == "number" and (type(b) == "string" or type(b) == "table") then
+	local function isSequence(value)
+		return type(value) == "string" or isTuple(value) or isList(value)
+	end
+	if Numbers.isNumeric(a) and isSequence(b) then
 		a, b = b, a
 	end
-	if type(b) == "number" then
-		-- string.rep and numeric loops would silently round a fractional count.
-		if b % 1 ~= 0 and (type(a) == "string" or isTuple(a) or isList(a)) then
+	if isSequence(a) and Numbers.isNumeric(b) then
+		-- Counts may be bools or boxed: a float (even 2.0) is an error, a huge int cannot be built.
+		if Numbers.isFloat(b) then
 			fail("TypeError: can't multiply sequence by non-int of type 'float'")
+		elseif Numbers.isBig(b) then
+			if Numbers.compare(b, 0) == 1 then
+				fail("MemoryError: result is too large")
+			end
+			b = 0
 		end
+		b = Numbers.toNumber(b)
+	elseif Numbers.isBoxed(a) or Numbers.isBoxed(b) then
+		if Numbers.isNumeric(a) and Numbers.isNumeric(b) then
+			return Numbers.arithmetic("*", a, b)
+		end
+		-- Roblox types (Vector3 * 2.0) need plain numbers.
+		if Numbers.isBoxed(a) then a = Numbers.toNumber(a) end
+		if Numbers.isBoxed(b) then b = Numbers.toNumber(b) end
+	end
+	if type(b) == "number" then
 		if type(a) == "string" then
 			return string.rep(a, math.max(b, 0))
 		elseif getmetatable(a) == ListMeta or isList(a) then
@@ -853,6 +871,11 @@ function py.len(value)
 		fail("TypeError: object of type '" .. typeName(value) .. "' has no len()")
 	end
 	local meta = getmetatable(value)
+	if meta == SetMeta then
+		return #value.list
+	elseif meta == ViewMeta then
+		return #py.dictKeys(value.dict)
+	end
 	if meta ~= nil and meta ~= ListMeta and meta ~= DictMeta then
 		-- Some other kind of table (e.g. a Roblox-adjacent container): best effort.
 		return #value
