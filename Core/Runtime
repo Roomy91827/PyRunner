@@ -787,7 +787,8 @@ function py.iter(value)
 				return nil
 			end
 			index += 1
-			return index, item
+			-- Iterators hand out None as the sentinel; loops must see a real None.
+			return index, py.load(item)
 		end
 	end
 	if type(value) ~= "table" then
