@@ -43,6 +43,32 @@ local CASES = {
 	{ "try:\n    while True:\n        pass\nexcept:\n    pass", error = "budget" },
 	{ "def f():\n    return f()\nf()", error = "RecursionError" },
 	{ "x = 'a' * 100000000", error = "MemoryError" },
+	-- huge repetition counts: empty sequences never allocate
+	{ 'print([] * (10 ** 100))\nprint("" * (10 ** 100))\nprint(() * (10 ** 100))', "[]||()" },
+	{ "print((10 ** 100) * [], len((10 ** 100) * ()), len((10 ** 100) * ''))", "[] 0 0" },
+	{ "print([] * 10 ** 12, len(() * 10 ** 12), len('' * 10 ** 12))", "[] 0 0" },
+	{ "print(len('ab' * -(10 ** 100)), [1] * -(10 ** 100), (1,) * -(10 ** 100))", "0 [] ()" },
+	{ "x = [1] * (10 ** 100)", error = "MemoryError" },
+	{ "x = 'a' * (10 ** 100)", error = "MemoryError" },
+	{ "x = (10 ** 100) * (1,)", error = "MemoryError" },
+	-- fractional repetition counts
+	{ "x = 'ab' * 2.0", error = "TypeError" },
+	{ "x = [1] * 1.5", error = "TypeError" },
+	{ "x = (1,) * 0.5", error = "TypeError" },
+	-- boxed (big) integer multiplication
+	{ "print(10 ** 20 * 3, 3 * 10 ** 20, (10 ** 20) * (10 ** 20))", "300000000000000000000 300000000000000000000 10000000000000000000000000000000000000000" },
+	-- lengths of sets and dictionary views
+	{ "d = {'a': 1, 'b': 2}\nprint(len({1, 2, 3}), len(frozenset([1, 2])), len(d.keys()), len(d.values()), len(d.items()))", "3 2 2 2 2" },
+	-- self-augmentation
+	{ "a = [1, 2]\na += a\nprint(a)", "[1, 2, 1, 2]" },
+	{ "a = [1, 2]\na *= 2\nprint(a)", "[1, 2, 1, 2]" },
+	-- zip(strict=True)
+	{ "print(list(zip([1, 2], 'ab', (3, 4), strict=True)))", "[(1, 'a', 3), (2, 'b', 4)]" },
+	{ "print(list(zip([1, 2], [1, 2, 3], [1], strict=True)))", error = "ValueError" },
+	{ "print(list(zip([1, 2, 3], [1, 2], [1, 2], strict=True)))", error = "ValueError" },
+	-- custom iterators yielding consecutive None values
+	{ "class It:\n    def __init__(self):\n        self.i = 0\n    def __iter__(self):\n        return self\n    def __next__(self):\n        self.i += 1\n        if self.i > 4:\n            raise StopIteration\n        return None if self.i < 4 else 4\nprint(list(It()))", "[None, None, None, 4]" },
+	{ "class It:\n    def __init__(self):\n        self.i = 0\n    def __iter__(self):\n        return self\n    def __next__(self):\n        self.i += 1\n        if self.i > 3:\n            raise StopIteration\n        return None\nprint(len(list(It())), [x for x in It()])", "3 [None, None, None]" },
 	{ 'print(game.GetService("Players").Name)', "Players" },
 	{ "print(game.Parent)", "None" },
 	{ "x = game.Parent\nprint(x is None)", "True" },
