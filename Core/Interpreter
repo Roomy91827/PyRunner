@@ -2633,6 +2633,13 @@ local function newState(options)
 
 	local function binary(op, a, b, inPlace)
 		if op == "%" and type(a) == "string" then return percentFormat(a, b) end
+		-- list += iterable: the list consumes the right side itself (no __radd__), keeping its identity.
+		if inPlace and op == "+" and isList(a) and special(a, "__iadd__") == nil then
+			local more = items(b)
+			sized(#a + #more, MAX_ITEMS)
+			table.move(more, 1, #more, #a + 1, a)
+			return a
+		end
 		local dunder = DUNDERS[op]
 		if dunder and (classOf(a) or classOf(b)) then
 			local found, result
