@@ -1,4 +1,4 @@
-	-- Interpreter: the one execution engine. It executes the AST directly, so it works on the client
+-- Interpreter: the one execution engine. It executes the AST directly, so it works on the client
 -- and the server without loadstring. User code only sees the globals defined below (Roblox
 -- globals such as game and Instance are exposed on purpose; require and loadstring are not).
 local AST = require(script.Parent.AST)
@@ -2686,7 +2686,12 @@ local function newState(options)
 			if op == "*" then
 				local count = if Numbers.isBoxed(a) then a elseif Numbers.isBoxed(b) then b else nil
 				if count and (type(a) == "string" or type(b) == "string" or isList(a) or isList(b) or isTuple(a) or isTuple(b)) then
-					if Numbers.isBig(count) then fail("MemoryError: result is too large", true) end
+					if Numbers.isBig(count) and not Numbers.isFloat(count) then
+						-- Empty sequences and zero/negative counts never allocate; py.mul decides.
+						local seq = if Numbers.isBoxed(a) then b else a
+						if Numbers.compare(count, 0) == 1 and #seq > 0 then fail("MemoryError: result is too large", true) end
+						return py.mul(a, b)
+					end
 					fail("TypeError: can't multiply sequence by non-int of type 'float'")
 				end
 			end
@@ -2704,9 +2709,8 @@ local function newState(options)
 			local seq, n = a, b
 			if type(a) == "number" then seq, n = b, a end
 			if type(n) == "number" and type(seq) == "string" then sized(#seq * n, MAX_TEXT)
-			elseif type(n) == "number" and isList(seq) then
+			elseif type(n) == "number" and (isList(seq) or isTuple(seq)) then
 				sized(#seq * n, MAX_ITEMS)
-				sized(n, MAX_ITEMS)
 			end
 			return py.mul(a, b)
 		end
