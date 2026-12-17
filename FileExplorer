@@ -1,0 +1,1317 @@
+-- FileExplorer: the sidebar that lists the project's files and folders.
+--
+-- Files live in memory only (the project runs on the client), and every open
+-- tab shows exactly one file. Closing a tab keeps the file; deleting the file
+-- in the explorer closes its tab.
+--
+-- Layout is Scale only (a percentage of the parent): no UIScale and no pixel
+-- offsets. The pixel numbers in this file are measuring sticks that decide
+-- WHICH percentages to apply; they never size a GUI object directly.
+
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+
+local FileExplorer = {}
+FileExplorer.__index = FileExplorer
+
+local MAX_ITEMS = 200 -- files and folders that can be made by hand
+local MAX_NAME = 32
+local MAX_DEPTH = 8 -- folders inside folders
+local MIN_CONSOLE_WIDTH = 380 -- px; a narrower window keeps the sidebar closed
+local SIDEBAR_PX = 190
+local SIDEBAR_MIN_SHARE = 0.18
+local SIDEBAR_MAX_SHARE = 0.34
+local SCROLLBAR_PX = 4
+local ARM_SECONDS = 3 -- how long "Confirm?" waits on the Delete button
+local BAD_CHARACTERS = '[/\\:*?"<>|]'
+
+local COLORS = {
+	text = Color3.fromRGB(238, 237, 240),
+	closed = Color3.fromRGB(190, 190, 205),
+	dim = Color3.fromRGB(150, 150, 170),
+	running = Color3.fromRGB(120, 230, 130),
+	destination = Color3.fromRGB(255, 190, 90),
+	danger = Color3.fromRGB(255, 110, 110),
+	selected = Color3.fromRGB(40, 62, 112),
+	active = Color3.fromRGB(0, 122, 204),
+	hover = Color3.fromRGB(14, 46, 100),
+	accent = Color3.fromRGB(0, 122, 204),
+}
+
+----------------------------------------------------------------
+-- TREE
+----------------------------------------------------------------
+
+local nextId = 0
+
+local function newNode(kind, name, parent)
+	nextId += 1
+
+	return {
+		Id = nextId,
+		Kind = kind, -- "file" or "folder"
+		Name = name,
+		Parent = parent,
+		Children = if kind == "folder" then {} else nil,
+		Text = "", -- the code, kept while the file has no tab
+		Expanded = true,
+		Session = nil, -- the tab showing this file
+		Scratch = false, -- a blank buffer made by a tab: dropped again if closed untouched
+		Deleted = false,
+	}
+end
+
+local function findChild(folder, name, except)
+	local key = string.lower(name)
+
+	for _, child in folder.Children do
+		if child ~= except and string.lower(child.Name) == key then
+			return child
+		end
+	end
+
+	return nil
+end
+
+local function defaultName(folder, kind)
+	local number = 1
+
+	while true do
+		local name = if kind == "file" then `script{number}.py` else `folder{number}`
+
+		if not findChild(folder, name) then
+			return name
+		end
+
+		number += 1
+	end
+end
+
+local function depthOf(node)
+	local depth = 0
+
+	while node.Parent do
+		depth += 1
+		node = node.Parent
+	end
+
+	return depth
+end
+
+-- Folder levels below a node.
+local function heightOf(node)
+	local height = 0
+
+	if node.Kind == "folder" then
+		for _, child in node.Children do
+			if child.Kind == "folder" then
+				height = math.max(height, 1 + heightOf(child))
+			end
+		end
+	end
+
+	return height
+end
+
+local function isInside(node, ancestor)
+	while node do
+		if node == ancestor then
+			return true
+		end
+
+		node = node.Parent
+	end
+
+	return false
+end
+
+local function countItems(folder)
+	local count = 0
+
+	for _, child in folder.Children do
+		count += 1
+
+		if child.Kind == "folder" then
+			count += countItems(child)
+		end
+	end
+
+	return count
+end
+
+-- Returns the cleaned name, or nil and the reason it cannot be used.
+local function cleanName(raw, isFile)
+	local name = string.match(raw or "", "^%s*(.-)%s*$")
+
+	if name == "" then
+		return nil, "A name cannot be empty."
+	end
+
+	if string.find(name, BAD_CHARACTERS) then
+		return nil, 'A name cannot contain / \\ : * ? " < > |'
+	end
+
+	if name == "." or name == ".." then
+		return nil, "That name is not allowed."
+	end
+
+	-- Python files get their extension if none was typed.
+	if isFile and not string.find(name, "%.") then
+		name ..= ".py"
+	end
+
+	if #name > MAX_NAME then
+		return nil, `A name can be at most {MAX_NAME} characters.`
+	end
+
+	return name
+end
+
+----------------------------------------------------------------
+-- CONSTRUCTION
+----------------------------------------------------------------
+
+-- console: the ConsoleFrame that holds the ActivityBar and Explorer frames.
+-- callbacks: open(node), closeTab(node), renamed(node), relayout(),
+-- activeNode(), running(node), keysEnabled(), notify(text).
+function FileExplorer.new(console, callbacks)
+	local self = setmetatable({}, FileExplorer)
+
+	self.cb = callbacks
+	self.ActivityBar = console:WaitForChild("ActivityBar")
+	self.FilesButton = self.ActivityBar:WaitForChild("FilesButton")
+	self.Panel = console:WaitForChild("Explorer")
+	self.List = self.Panel:WaitForChild("List")
+	self.Template = self.List:WaitForChild("RowTemplate")
+	self.Divider = self.Panel:WaitForChild("Divider")
+
+	self.Buttons = {
+		NewFile = self.Panel:WaitForChild("NewFile"),
+		NewFolder = self.Panel:WaitForChild("NewFolder"),
+		Rename = self.Panel:WaitForChild("Rename"),
+		Delete = self.Panel:WaitForChild("Delete"),
+	}
+
+	self.Template.Visible = false
+
+	self.Root = newNode("folder", "Scripts", nil)
+	self.Root.IsRoot = true
+
+	self.Rows = {} -- node -> { Button, Arrow, Label, Dot }
+	self.Order = {} -- the rows on show, top to bottom: { Node, Depth }
+	self.Selected = nil
+	self.Hover = nil
+	self.Drag = nil -- a press on a row: { Node, Input, Offset, Start, Active, Touch, Ghost }
+	self.DropTarget = nil -- the folder a dragged item would land in
+	self.DragHappened = false -- the press that just ended was a drag, not a click
+	self.Armed = nil -- the node the Delete button has asked to confirm
+	self.Renaming = nil -- { Finish = function(save) }
+	self.Open = true -- the user's choice; a narrow window can still hide it
+	self.Dirty = true -- the rows need rebuilding
+	self.Focused = false -- the last click was inside the explorer
+	self.PanelKey = nil -- the sizes the panel was last laid out for
+	self.RowsStale = false
+	self.fontPx = 14
+	self.rowPx = 25
+	self.listWidth = 0
+	self.listHeight = 0
+	self.panelHeight = 1
+	self.Connections = {}
+	local function press(Name, Action)
+		self.Buttons[Name].Activated:Connect(function()
+			self.Focused = true
+			Action()
+		end)
+	end
+
+	press("NewFile", function() self:NewFile() end)
+	press("NewFolder", function() self:NewFolder() end)
+	press("Rename", function() self:BeginRename(self.Selected) end)
+	press("Delete", function() self:Delete() end)
+
+	self.FilesButton.Activated:Connect(function()
+		self:ToggleOpen()
+	end)
+
+	self.Panel.InputBegan:Connect(function(InputObject)
+		if InputObject.UserInputType == Enum.UserInputType.MouseButton1
+			or InputObject.UserInputType == Enum.UserInputType.Touch then
+			self.Focused = true
+		end
+	end)
+
+	table.insert(self.Connections, UserInputService.TextBoxFocused:Connect(function()
+		self.Focused = false
+	end))
+
+	table.insert(self.Connections, UserInputService.InputBegan:Connect(function(InputObject)
+		self:_key(InputObject)
+	end))
+
+	table.insert(self.Connections, UserInputService.InputChanged:Connect(function(InputObject)
+		self:_dragMoved(InputObject)
+	end))
+
+	table.insert(self.Connections, UserInputService.InputEnded:Connect(function(InputObject)
+		self:_dragEnded(InputObject)
+	end))
+
+	return self
+end
+
+function FileExplorer:Destroy()
+	self:_endRename(false)
+	self:_endDrag(false)
+
+	for _, Connection in self.Connections do
+		Connection:Disconnect()
+	end
+
+	table.clear(self.Connections)
+end
+
+----------------------------------------------------------------
+-- FILES (used by the tabs)
+----------------------------------------------------------------
+
+-- The folder new items go into: the selected folder, the selected file's
+-- folder, or the top folder.
+function FileExplorer:_targetFolder()
+	local node = self.Selected
+
+	if not node or node.Deleted then
+		return self.Root
+	end
+
+	if node.Kind == "folder" then
+		return node
+	end
+
+	return node.Parent
+end
+
+-- A new file with the next free name. Tabs call this for a blank tab.
+function FileExplorer:CreateFile(text, parent)
+	parent = parent or self:_targetFolder()
+
+	local node = newNode("file", defaultName(parent, "file"), parent)
+	node.Text = text or ""
+	node.Scratch = node.Text == ""
+
+	table.insert(parent.Children, node)
+	parent.Expanded = true
+
+	self:Refresh()
+
+	return node
+end
+
+-- A tab closed: the file keeps the text. A blank tab that was never named or
+-- typed in leaves no file behind, unless it was the last tab and reopens.
+function FileExplorer:Detach(node, text, keep)
+	if node.Deleted then
+		return
+	end
+
+	node.Session = nil
+	node.Text = text
+
+	if node.Scratch and not keep and not string.find(text, "%S") then
+		self:_remove(node)
+	end
+
+	self:Refresh()
+end
+
+-- Renames a file or folder. Returns the new name, or nil and the reason.
+function FileExplorer:Rename(node, raw)
+	if not node or node.IsRoot or node.Deleted then
+		return nil, nil
+	end
+
+	local name, reason = cleanName(raw, node.Kind == "file")
+
+	if not name then
+		return nil, reason
+	end
+
+	if name == node.Name then
+		return name
+	end
+
+	if findChild(node.Parent, name, node) then
+		return nil, `"{name}" already exists in {node.Parent.Name}.`
+	end
+
+	node.Name = name
+	node.Scratch = false
+
+	self:Refresh()
+	self.cb.renamed(node)
+
+	return name
+end
+
+-- Selects a file (when its tab comes to the front) and shows it in the tree.
+function FileExplorer:Reveal(node)
+	if not node or node.Deleted or (self.Drag and self.Drag.Active) then
+		return
+	end
+
+	self:_select(node)
+
+	local changed = false
+	local folder = node.Parent
+
+	while folder do
+		if not folder.Expanded then
+			folder.Expanded = true
+			changed = true
+		end
+
+		folder = folder.Parent
+	end
+
+	if changed then
+		self:Refresh()
+	else
+		self:Paint()
+	end
+
+	self:_scrollTo(node)
+end
+
+function FileExplorer:_select(node)
+	if self.Selected ~= node then
+		self.Armed = nil
+	end
+
+	self.Selected = node
+end
+
+function FileExplorer:_remove(node)
+	local siblings = node.Parent and node.Parent.Children
+
+	if siblings then
+		local Index = table.find(siblings, node)
+
+		if Index then
+			table.remove(siblings, Index)
+		end
+	end
+
+	local function mark(item)
+		item.Deleted = true
+
+		if item.Kind == "folder" then
+			for _, child in item.Children do
+				mark(child)
+			end
+		end
+	end
+
+	mark(node)
+
+	if self.Selected and isInside(self.Selected, node) then
+		self.Selected = node.Parent
+	end
+
+	if self.Drag and isInside(self.Drag.Node, node) then
+		self:_endDrag(false)
+	end
+
+	if self.Armed and isInside(self.Armed, node) then
+		self.Armed = nil
+	end
+end
+
+----------------------------------------------------------------
+-- ACTIONS (buttons, keys)
+----------------------------------------------------------------
+
+function FileExplorer:NewFile()
+	self:_cancelMove()
+
+	if countItems(self.Root) >= MAX_ITEMS then
+		self.cb.notify(`The explorer holds {MAX_ITEMS} items at most.`)
+		return
+	end
+
+	local node = self:CreateFile("", self:_targetFolder())
+	node.Scratch = false -- made on purpose: it stays even if closed empty
+
+	self:_select(node)
+	self.cb.open(node)
+	self:Refresh()
+	self:_scrollTo(node)
+	self:BeginRename(node)
+end
+
+function FileExplorer:NewFolder()
+	self:_cancelMove()
+
+	if countItems(self.Root) >= MAX_ITEMS then
+		self.cb.notify(`The explorer holds {MAX_ITEMS} items at most.`)
+		return
+	end
+
+	local parent = self:_targetFolder()
+
+	if depthOf(parent) + 1 > MAX_DEPTH then
+		self.cb.notify(`Folders can go {MAX_DEPTH} levels deep at most.`)
+		return
+	end
+
+	local node = newNode("folder", defaultName(parent, "folder"), parent)
+	table.insert(parent.Children, node)
+	parent.Expanded = true
+
+	self:_select(node)
+	self:Refresh()
+	self:_scrollTo(node)
+	self:BeginRename(node)
+end
+
+-- Replaces the row's name with a text box. Enter or clicking away keeps the
+-- name; Escape cancels.
+function FileExplorer:BeginRename(node)
+	if not node or node.IsRoot or node.Deleted then
+		return
+	end
+
+	self:_cancelMove()
+	self:_endRename(true)
+
+	local row = self.Rows[node]
+
+	if not row then
+		return
+	end
+
+	local Label = row.Label
+	local Box = Instance.new("TextBox")
+
+	Box.Name = "RenameBox"
+	Box.BackgroundColor3 = Color3.fromRGB(0, 14, 38)
+	Box.BorderSizePixel = 1
+	Box.BorderColor3 = COLORS.accent
+	Box.ClearTextOnFocus = false
+	Box.FontFace = Label.FontFace
+	Box.TextSize = Label.TextSize
+	Box.TextColor3 = COLORS.text
+	Box.TextXAlignment = Enum.TextXAlignment.Left
+	Box.TextTruncate = Enum.TextTruncate.AtEnd
+	Box.Position = Label.Position
+	Box.Size = Label.Size
+	Box.ZIndex = Label.ZIndex + 2
+	Box.Text = node.Name
+	Box.Parent = row.Button
+
+	Label.Visible = false
+
+	local Finished = false
+	local Rename = {}
+
+	function Rename.Finish(Save)
+		if Finished then
+			return
+		end
+
+		Finished = true
+		self.Renaming = nil
+
+		local Text = Box.Text
+
+		Box:Destroy()
+		Label.Visible = true
+
+		if Save then
+			local Final, Reason = self:Rename(node, Text)
+
+			if not Final and Reason then
+				self.cb.notify(Reason)
+			end
+		end
+
+		self:Refresh()
+	end
+
+	self.Renaming = Rename
+
+	Box:GetPropertyChangedSignal("Text"):Connect(function()
+		if #Box.Text > MAX_NAME then
+			Box.Text = string.sub(Box.Text, 1, MAX_NAME)
+		end
+	end)
+
+	Box.FocusLost:Connect(function(_, Cause)
+		Rename.Finish(not (Cause and Cause.KeyCode == Enum.KeyCode.Escape))
+	end)
+
+	Box:CaptureFocus()
+
+	-- Select the name without its extension, so typing replaces just the name.
+	task.defer(function()
+		if not Finished and Box.Parent then
+			local StemEnd = #Box.Text
+
+			if node.Kind == "file" then
+				local Dot = string.match(Box.Text, "^.*()%.")
+
+				if Dot and Dot > 1 then
+					StemEnd = Dot - 1
+				end
+			end
+
+			Box.CursorPosition = StemEnd + 1
+			Box.SelectionStart = 1
+		end
+	end)
+end
+
+function FileExplorer:_endRename(save)
+	if self.Renaming then
+		self.Renaming.Finish(save)
+	end
+end
+
+----------------------------------------------------------------
+-- DRAG TO MOVE
+----------------------------------------------------------------
+
+-- Press a file or folder and drag it onto a folder (or onto the top folder, or
+-- the empty space below the rows) to move it there. A mouse starts dragging
+-- after a few pixels; a finger has to rest on the row first, because moving a
+-- finger at once scrolls the list.
+local DRAG_START_PX = 6
+local TOUCH_HOLD_SECONDS = 0.35
+
+local function isPointer(InputObject)
+	return InputObject.UserInputType == Enum.UserInputType.MouseButton1
+		or InputObject.UserInputType == Enum.UserInputType.Touch
+end
+
+local function covers(Object, Point)
+	local Corner, Size = Object.AbsolutePosition, Object.AbsoluteSize
+
+	return Point.X >= Corner.X and Point.X <= Corner.X + Size.X
+		and Point.Y >= Corner.Y and Point.Y <= Corner.Y + Size.Y
+end
+
+function FileExplorer:_press(node, Button, InputObject)
+	if not isPointer(InputObject) then
+		return
+	end
+
+	self.DragHappened = false
+
+	if node.IsRoot or self.Renaming then
+		return
+	end
+
+	local Raw = Vector2.new(InputObject.Position.X, InputObject.Position.Y)
+
+	-- Input positions are sometimes measured below the top bar. The press is
+	-- inside the row, so whichever reading lands inside it is the right one.
+	local Offset = Vector2.zero
+
+	if not covers(Button, Raw) and covers(Button, Raw + GuiService:GetGuiInset()) then
+		Offset = GuiService:GetGuiInset()
+	end
+
+	local Drag = {
+		Node = node,
+		Input = InputObject,
+		Offset = Offset,
+		Start = Raw,
+		Active = false,
+		Touch = InputObject.UserInputType == Enum.UserInputType.Touch,
+	}
+
+	self.Drag = Drag
+
+	if Drag.Touch then
+		task.delay(TOUCH_HOLD_SECONDS, function()
+			if self.Drag == Drag and not Drag.Active then
+				self:_startDrag()
+				self:_dragTo(Vector2.new(Drag.Input.Position.X, Drag.Input.Position.Y) + Drag.Offset)
+			end
+		end)
+	end
+end
+
+function FileExplorer:_startDrag()
+	local Drag = self.Drag
+
+	Drag.Active = true
+	self.DragHappened = true
+	self.Focused = true
+	self:_endRename(true)
+
+	if Drag.Touch then
+		self.List.ScrollingEnabled = false
+	end
+
+	local Ghost = Instance.new("TextLabel")
+
+	Ghost.Name = "DragGhost"
+	Ghost.Active = false
+	Ghost.AnchorPoint = Vector2.new(0, 0.5)
+	Ghost.BackgroundColor3 = COLORS.selected
+	Ghost.BackgroundTransparency = 0.1
+	Ghost.BorderSizePixel = 0
+	Ghost.FontFace = self.Template:WaitForChild("Label").FontFace
+	Ghost.Text = " " .. Drag.Node.Name
+	Ghost.TextColor3 = COLORS.text
+	Ghost.TextSize = self.fontPx
+	Ghost.TextXAlignment = Enum.TextXAlignment.Left
+	Ghost.TextTruncate = Enum.TextTruncate.AtEnd
+	Ghost.ZIndex = 50
+	Ghost.Parent = self.Panel:FindFirstAncestorOfClass("ScreenGui")
+
+	Drag.Ghost = Ghost
+end
+
+-- Point is where the pointer is, in the GUI's own pixels.
+function FileExplorer:_dragTo(Point)
+	local Drag = self.Drag
+
+	if not Drag or not Drag.Active then
+		return
+	end
+
+	local Screen = Drag.Ghost.Parent
+	local Corner, Size = Screen.AbsolutePosition, Screen.AbsoluteSize
+
+	if Size.X > 0 and Size.Y > 0 then
+		local WidthPx = math.max(self.listWidth * 0.7, self.rowPx * 4)
+
+		Drag.Ghost.Size = UDim2.fromScale(WidthPx / Size.X, self.rowPx / Size.Y)
+		Drag.Ghost.Position = UDim2.fromScale((Point.X + 12 - Corner.X) / Size.X, (Point.Y - Corner.Y) / Size.Y)
+	end
+
+	-- The folder under the pointer; a file stands for its own folder.
+	local Target = nil
+
+	if covers(self.List, Point) then
+		Target = self.Root
+
+		for node, row in self.Rows do
+			if covers(row.Button, Point) then
+				Target = if node.Kind == "folder" then node else node.Parent
+				break
+			end
+		end
+	end
+
+	if Target and (isInside(Target, Drag.Node) or Target == Drag.Node.Parent) then
+		Target = nil -- into itself, or where it already is
+	end
+
+	if Target ~= self.DropTarget then
+		self.DropTarget = Target
+		self:Paint()
+	end
+end
+
+function FileExplorer:_dragMoved(InputObject)
+	local Drag = self.Drag
+
+	if not Drag then
+		return
+	end
+
+	local Position
+
+	if Drag.Touch then
+		if InputObject ~= Drag.Input then
+			return
+		end
+
+		Position = Vector2.new(Drag.Input.Position.X, Drag.Input.Position.Y)
+	else
+		if InputObject.UserInputType ~= Enum.UserInputType.MouseMovement then
+			return
+		end
+
+		-- A release outside the game window is never reported.
+		if not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+			self:_endDrag(false)
+			return
+		end
+
+		Position = Vector2.new(InputObject.Position.X, InputObject.Position.Y)
+	end
+
+	if not Drag.Active then
+		if (Position - Drag.Start).Magnitude < DRAG_START_PX then
+			return
+		end
+
+		if Drag.Touch then
+			self.Drag = nil -- the finger is scrolling the list
+			return
+		end
+
+		self:_startDrag()
+	end
+
+	self:_dragTo(Position + Drag.Offset)
+end
+
+function FileExplorer:_dragEnded(InputObject)
+	local Drag = self.Drag
+
+	if not Drag then
+		return
+	end
+
+	if Drag.Touch then
+		if InputObject ~= Drag.Input then
+			return
+		end
+	elseif InputObject.UserInputType ~= Enum.UserInputType.MouseButton1 then
+		return
+	end
+
+	self:_endDrag(true)
+end
+
+-- Drop is true when the pointer was released: the item moves to the folder it is over.
+function FileExplorer:_endDrag(Drop)
+	local Drag = self.Drag
+	local Target = self.DropTarget
+
+	self.Drag = nil
+	self.DropTarget = nil
+	self.List.ScrollingEnabled = true
+
+	if not Drag then
+		return
+	end
+
+	if Drag.Ghost then
+		Drag.Ghost:Destroy()
+	end
+
+	if not Drag.Active then
+		return
+	end
+
+	-- The click that follows the release belongs to the drag; ignore it.
+	task.delay(0.15, function()
+		self.DragHappened = false
+	end)
+
+	self:Paint()
+
+	if Drop and Target and not Target.Deleted and not Drag.Node.Deleted then
+		self:_moveTo(Drag.Node, Target)
+	end
+end
+
+function FileExplorer:_cancelMove()
+	self:_endDrag(false)
+end
+
+function FileExplorer:_moveTo(node, destination)
+	if node.Parent == destination then
+		return
+	end
+
+	if isInside(destination, node) then
+		self.cb.notify("A folder cannot move into itself.")
+	elseif findChild(destination, node.Name) then
+		self.cb.notify(`"{node.Name}" already exists in {destination.Name}.`)
+	elseif node.Kind == "folder" and depthOf(destination) + 1 + heightOf(node) > MAX_DEPTH then
+		self.cb.notify(`Folders can go {MAX_DEPTH} levels deep at most.`)
+	else
+		local siblings = node.Parent.Children
+
+		table.remove(siblings, table.find(siblings, node))
+		node.Parent = destination
+		table.insert(destination.Children, node)
+		destination.Expanded = true
+		self:_select(node)
+	end
+
+	self:Refresh()
+	self:_scrollTo(self.Selected)
+end
+
+-- Pressed twice, because it throws code away.
+function FileExplorer:Delete()
+	local node = self.Selected
+
+	if not node or node.IsRoot then
+		self.cb.notify("Select a file or folder to delete first.")
+		return
+	end
+
+	self:_cancelMove()
+
+	if self.Armed ~= node then
+		self.Armed = node
+		self:Paint()
+
+		task.delay(ARM_SECONDS, function()
+			if self.Armed == node then
+				self.Armed = nil
+				self:Paint()
+			end
+		end)
+
+		return
+	end
+
+	self.Armed = nil
+
+	local openFiles = {}
+
+	local function collect(item)
+		if item.Kind == "file" then
+			if item.Session then
+				table.insert(openFiles, item)
+			end
+		else
+			for _, child in item.Children do
+				collect(child)
+			end
+		end
+	end
+
+	collect(node)
+	self:_remove(node)
+
+	for _, file in openFiles do
+		self.cb.closeTab(file)
+	end
+
+	self:Refresh()
+end
+
+function FileExplorer:ToggleOpen()
+	if not self.Open and self.ConsoleWidth and self.ConsoleWidth < MIN_CONSOLE_WIDTH then
+		self.cb.notify("Make the window wider to show the explorer.")
+		return
+	end
+
+	self.Open = not self.Open
+	self.cb.relayout()
+end
+
+-- What a click on a row does.
+function FileExplorer:_click(node)
+	self.Focused = true
+
+	-- A press that turned into a drag is not a click.
+	if self.DragHappened then
+		self.DragHappened = false
+		return
+	end
+
+	self:_select(node)
+
+	if node.Kind == "folder" then
+		node.Expanded = not node.Expanded
+		self:Refresh()
+	else
+		self.cb.open(node)
+		self:Paint()
+	end
+end
+
+function FileExplorer:_key(InputObject)
+	if InputObject.KeyCode == Enum.KeyCode.Escape and self.Drag then
+		self:_endDrag(false)
+		return
+	end
+
+	if not self.Focused or not self.Panel.Visible or not self.cb.keysEnabled() then
+		return
+	end
+
+	if UserInputService:GetFocusedTextBox() then
+		return
+	end
+
+	local Key = InputObject.KeyCode
+
+	if Key == Enum.KeyCode.F2 then
+		self:BeginRename(self.Selected)
+	elseif Key == Enum.KeyCode.Delete then
+		self:Delete()
+	elseif Key == Enum.KeyCode.Escape then
+		if self.Armed then
+			self.Armed = nil
+			self:Paint()
+		end
+	elseif Key == Enum.KeyCode.Return then
+		-- Ctrl+Enter runs the program; it is not this key.
+		if self.Selected and not UserInputService:IsKeyDown(Enum.KeyCode.LeftControl)
+			and not UserInputService:IsKeyDown(Enum.KeyCode.RightControl) then
+			self:_click(self.Selected)
+		end
+	elseif Key == Enum.KeyCode.Up or Key == Enum.KeyCode.Down then
+		local Index = 0
+
+		for Position, Entry in self.Order do
+			if Entry.Node == self.Selected then
+				Index = Position
+				break
+		end
+		end
+
+		Index = math.clamp(Index + (if Key == Enum.KeyCode.Down then 1 else -1), 1, math.max(#self.Order, 1))
+
+		local Entry = self.Order[Index]
+
+		if Entry then
+			self:_select(Entry.Node)
+			self:Paint()
+			self:_scrollTo(Entry.Node)
+		end
+	end
+end
+
+----------------------------------------------------------------
+-- ROWS
+----------------------------------------------------------------
+
+-- The rows on show, top to bottom. Folders first, then files, A to Z. While a
+-- destination is being picked every folder is open.
+function FileExplorer:_visible()
+	local out = { { Node = self.Root, Depth = 0 } }
+
+	local function walk(folder, depth)
+		local kids = table.clone(folder.Children)
+
+		table.sort(kids, function(A, B)
+			if A.Kind ~= B.Kind then
+				return A.Kind == "folder"
+			end
+
+			return string.lower(A.Name) < string.lower(B.Name)
+		end)
+
+		for _, kid in kids do
+			table.insert(out, { Node = kid, Depth = depth })
+
+			if kid.Kind == "folder" and kid.Expanded then
+				walk(kid, depth + 1)
+			end
+		end
+	end
+
+	if self.Root.Expanded then
+		walk(self.Root, 1)
+	end
+
+	return out
+end
+
+-- The tree changed: rebuild the rows the next time the panel is on show.
+function FileExplorer:Refresh()
+	self.Dirty = true
+
+	if self.PanelKey and self.Panel.Visible then
+		self:_build()
+	end
+end
+
+function FileExplorer:_build()
+	self:_endRename(true)
+	self.Dirty = false
+	self.Hover = nil
+
+	for _, row in self.Rows do
+		row.Button:Destroy()
+	end
+
+	self.Rows = {}
+	self.Order = self:_visible()
+
+	for Index, Entry in self.Order do
+		local node = Entry.Node
+		local Button = self.Template:Clone()
+
+		Button.Name = "Row"
+		Button.Visible = true
+		Button.LayoutOrder = Index
+
+		local row = {
+			Button = Button,
+			Arrow = Button:WaitForChild("Arrow"),
+			Label = Button:WaitForChild("Label"),
+			Dot = Button:WaitForChild("Dot"),
+		}
+
+		row.Label.Text = node.Name
+
+		if node.Kind == "folder" then
+			row.Arrow.Text = if node.Expanded then "v" else ">"
+		else
+			row.Arrow.Text = ""
+		end
+
+		Button.Activated:Connect(function()
+			self:_click(node)
+		end)
+
+		Button.InputBegan:Connect(function(InputObject)
+			self:_press(node, Button, InputObject)
+		end)
+
+		Button.MouseEnter:Connect(function()
+			self.Hover = node
+			self:Paint()
+		end)
+
+		Button.MouseLeave:Connect(function()
+			if self.Hover == node then
+				self.Hover = nil
+				self:Paint()
+			end
+		end)
+
+		Button.Parent = self.List
+		self.Rows[node] = row
+	end
+
+	self:_layoutRows()
+	self:Paint()
+end
+
+-- Row sizes and text, as percentages of the list's canvas.
+function FileExplorer:_layoutRows()
+	local Width, ViewHeight, RowPx = self.listWidth, self.listHeight, self.rowPx
+
+	if Width <= 0 or ViewHeight <= 0 then
+		return
+	end
+
+	local Canvas = math.max(ViewHeight, #self.Order * RowPx)
+
+	-- A scrolling frame's canvas Scale is measured against the frame's PARENT
+	-- (the panel), not the list itself; rows are then measured against the canvas.
+	self.List.CanvasSize = UDim2.fromScale(0, Canvas / self.panelHeight)
+
+	local Indent = RowPx * 0.8
+	local ArrowPx = RowPx * 0.7
+	local DotPx = RowPx * 0.3
+	local DotRoom = DotPx * 2.2
+
+	for Index, Entry in self.Order do
+		local row = self.Rows[Entry.Node]
+		local Left = Entry.Depth * Indent
+
+		row.Button.Position = UDim2.fromScale(0, (Index - 1) * RowPx / Canvas)
+		row.Button.Size = UDim2.fromScale(1, RowPx / Canvas)
+
+		row.Arrow.Position = UDim2.fromScale(Left / Width, 0)
+		row.Arrow.Size = UDim2.fromScale(ArrowPx / Width, 1)
+		row.Arrow.TextSize = self.fontPx
+
+		row.Label.Position = UDim2.fromScale((Left + ArrowPx) / Width, 0)
+		row.Label.Size = UDim2.fromScale(math.max(1 - (Left + ArrowPx + DotRoom) / Width, 0.1), 1)
+		row.Label.TextSize = self.fontPx
+
+		row.Dot.AnchorPoint = Vector2.new(1, 0.5)
+		row.Dot.Size = UDim2.fromScale(DotPx / Width, DotPx / RowPx)
+		row.Dot.Position = UDim2.fromScale(1 - DotPx * 0.6 / Width, 0.5)
+	end
+end
+
+-- Colors that follow the selection, the front tab and what is running.
+function FileExplorer:Paint()
+	local ActiveNode = self.cb.activeNode()
+
+	for node, row in self.Rows do
+		local Selected = node == self.Selected
+		local Active = node == ActiveNode and node.Kind == "file"
+		local Running = node.Kind == "file" and self.cb.running(node)
+
+		if node == self.DropTarget then
+			row.Button.BackgroundColor3 = COLORS.destination
+			row.Button.BackgroundTransparency = 0.6
+		elseif Selected then
+			row.Button.BackgroundColor3 = COLORS.selected
+			row.Button.BackgroundTransparency = 0
+		elseif Active then
+			row.Button.BackgroundColor3 = COLORS.active
+			row.Button.BackgroundTransparency = 0.55
+		elseif node == self.Hover then
+			row.Button.BackgroundColor3 = COLORS.hover
+			row.Button.BackgroundTransparency = 0.2
+		else
+			row.Button.BackgroundTransparency = 1
+		end
+
+		local Color = COLORS.text
+
+		if Running then
+			Color = COLORS.running
+		elseif node.Kind == "file" and not node.Session then
+			Color = COLORS.closed
+		end
+
+		row.Label.TextColor3 = Color
+		row.Arrow.TextColor3 = COLORS.dim
+
+		row.Dot.Visible = node.Kind == "file" and node.Session ~= nil
+		row.Dot.BackgroundColor3 = if Running then COLORS.running else COLORS.accent
+	end
+
+	local Chosen = self.Selected ~= nil and not self.Selected.IsRoot
+
+	for _, Name in { "Rename", "Delete" } do
+		self.Buttons[Name].TextTransparency = if Chosen then 0 else 0.55
+	end
+
+	self.Buttons.Delete.Text = if self.Armed and self.Armed == self.Selected then "Confirm?" else "Delete"
+	self.Buttons.Delete.TextColor3 = if self.Armed and self.Armed == self.Selected then COLORS.danger else COLORS.text
+
+	local Shown = self.Panel.Visible
+
+	self.FilesButton.Accent.Visible = Shown
+
+	for _, Name in { "FolderBody", "FolderTab" } do
+		self.FilesButton[Name].BackgroundColor3 = if Shown then COLORS.text else COLORS.dim
+	end
+end
+
+function FileExplorer:_scrollTo(node)
+	if not node or self.listHeight <= 0 then
+		return
+	end
+
+	for Index, Entry in self.Order do
+		if Entry.Node == node then
+			local Top = (Index - 1) * self.rowPx
+			local Bottom = Top + self.rowPx
+			local Current = self.List.CanvasPosition.Y
+
+			if Top < Current then
+				self.List.CanvasPosition = Vector2.new(0, Top)
+			elseif Bottom > Current + self.listHeight then
+				self.List.CanvasPosition = Vector2.new(0, Bottom - self.listHeight)
+			end
+
+			return
+		end
+	end
+end
+
+----------------------------------------------------------------
+-- LAYOUT
+----------------------------------------------------------------
+
+-- Body text follows the window, as the editor's does; rows follow the text.
+function FileExplorer:SetTextSize(bodySize)
+	self.fontPx = math.max(10, math.floor(bodySize * 0.9))
+	self.rowPx = math.floor(self.fontPx * 1.8)
+end
+
+-- Largest text size, up to the default, at which Text fits in WidthPx.
+local function fitSize(Text, WidthPx, Max)
+	return math.clamp(math.floor(WidthPx * 0.9 / (#Text * 0.5)), 8, Max)
+end
+
+function FileExplorer:_layoutPanel(Width, Height)
+	local RowPx = self.rowPx
+	local RowH = RowPx / Height
+
+	self.Divider.Position = UDim2.fromScale(0.994, 0)
+	self.Divider.Size = UDim2.fromScale(0.006, 1)
+
+	local function place(Name, X, W, Row, Longest)
+		local Button = self.Buttons[Name]
+
+		Button.Position = UDim2.fromScale(X, Row * RowH)
+		Button.Size = UDim2.fromScale(W, RowH)
+		Button.TextSize = fitSize(Longest, Width * W, self.fontPx)
+	end
+
+	place("NewFile", 0, 0.5, 0, "+ Folder")
+	place("NewFolder", 0.5, 0.5, 0, "+ Folder")
+	place("Rename", 0, 0.5, 1, "Confirm?")
+	place("Delete", 0.5, 0.5, 1, "Confirm?")
+
+	local ListTop = 2 * RowPx
+
+	self.listWidth = math.max(Width - SCROLLBAR_PX, 0)
+	self.listHeight = math.max(Height - ListTop, 0)
+	self.panelHeight = Height
+
+	self.List.Visible = self.listHeight > 0
+	self.List.Position = UDim2.fromScale(0, ListTop / Height)
+	self.List.Size = UDim2.fromScale(1, math.max(1 - ListTop / Height, 0))
+end
+
+-- Places the activity bar and the sidebar inside the console, whose size in
+-- pixels is `console`. EditorHeight is the share of its height above the
+-- toolbar. Returns the share of the width on the left that the editors give up.
+function FileExplorer:Layout(console, EditorHeight)
+	local Width, Height = console.X, console.Y * EditorHeight
+
+	self.ConsoleWidth = console.X
+
+	if Width <= 0 or Height <= 0 then
+		return 0
+	end
+
+	local ActivityPx = math.clamp(math.floor(self.fontPx * 2.2), 24, 46)
+	local ActivityShare = math.min(ActivityPx / Width, 0.12)
+	local BarPx = ActivityShare * Width
+
+	self.ActivityBar.Position = UDim2.fromScale(0, 0)
+	self.ActivityBar.Size = UDim2.fromScale(ActivityShare, EditorHeight)
+
+	-- The files button is a square at the top of the strip.
+	local ButtonPx = BarPx * 0.84
+
+	self.FilesButton.AnchorPoint = Vector2.new(0.5, 0)
+	self.FilesButton.Position = UDim2.fromScale(0.5, BarPx * 0.08 / Height)
+	self.FilesButton.Size = UDim2.fromScale(ButtonPx / BarPx, ButtonPx / Height)
+
+	local Shown = self.Open and Width >= MIN_CONSOLE_WIDTH
+	local SideShare = math.clamp(SIDEBAR_PX / Width, SIDEBAR_MIN_SHARE, SIDEBAR_MAX_SHARE)
+
+	if self.Panel.Visible ~= Shown then
+		self.Panel.Visible = Shown
+
+		if not Shown then
+			self:_endRename(true)
+		end
+	end
+
+	if Shown then
+		self.Panel.Position = UDim2.fromScale(ActivityShare, 0)
+		self.Panel.Size = UDim2.fromScale(SideShare, EditorHeight)
+
+		local PanelWidth = SideShare * Width
+		local Key = string.format("%d,%d,%d,%d", math.round(PanelWidth), math.round(Height), self.rowPx, self.fontPx)
+
+		if Key ~= self.PanelKey then
+			self.PanelKey = Key
+			self:_layoutPanel(PanelWidth, Height)
+			self.RowsStale = true
+		end
+
+		if self.Dirty then
+			self:_build()
+		elseif self.RowsStale then
+			self:_layoutRows()
+		end
+
+		self.RowsStale = false
+	else
+		self.PanelKey = nil -- laid out afresh the next time it opens
+	end
+
+	self:Paint()
+
+	return ActivityShare + (if Shown then SideShare else 0)
+end
+
+return FileExplorer
