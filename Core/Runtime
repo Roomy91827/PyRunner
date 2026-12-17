@@ -578,6 +578,24 @@ function py.add(a, b)
 	elseif (getmetatable(a) == ListMeta or isList(a)) and (getmetatable(b) == ListMeta or isList(b)) then
 		return concatLists(a, b)
 	end
+	-- Anything Python cannot add must not reach Luau, whose error is not a TypeError.
+	-- Roblox types and tables with their own __add still go through.
+	local function unsupported(value)
+		if value == nil or value == NONE or type(value) == "function" then return true end
+		if type(value) ~= "table" then return false end
+		if isList(value) then return true end
+		local meta = getmetatable(value)
+		return meta == nil or meta == DictMeta or meta == SetMeta or meta == ViewMeta
+	end
+	if unsupported(a) or unsupported(b) then
+		local function name(value)
+			if value == nil or value == NONE then return "NoneType" end
+			if type(value) == "number" then return if value % 1 == 0 then "int" else "float" end
+			if type(value) == "boolean" then return "bool" end
+			return typeName(value)
+		end
+		fail("TypeError: unsupported operand type(s) for +: '" .. name(a) .. "' and '" .. name(b) .. "'")
+	end
 	return a + b
 end
 
@@ -613,6 +631,11 @@ function py.mul(a, b)
 			b = 0
 		end
 		b = Numbers.toNumber(b)
+	elseif isSequence(a) or isSequence(b) then
+		-- Never let Luau see these: it would turn "2" * "3" into 6.
+		local count = if isSequence(a) then b else a
+		local kind = if type(count) == "string" then "str" else typeName(count)
+		fail("TypeError: can't multiply sequence by non-int of type '" .. kind .. "'")
 	elseif Numbers.isBoxed(a) or Numbers.isBoxed(b) then
 		if Numbers.isNumeric(a) and Numbers.isNumeric(b) then
 			return Numbers.arithmetic("*", a, b)
@@ -620,6 +643,23 @@ function py.mul(a, b)
 		-- Roblox types (Vector3 * 2.0) need plain numbers.
 		if Numbers.isBoxed(a) then a = Numbers.toNumber(a) end
 		if Numbers.isBoxed(b) then b = Numbers.toNumber(b) end
+	end
+	-- None, dicts, sets, views and functions cannot be multiplied; Roblox types and
+	-- tables with their own __mul still go to Luau.
+	local function unsupported(value)
+		if value == nil or value == NONE or type(value) == "function" then return true end
+		if type(value) ~= "table" or isList(value) or isTuple(value) then return false end
+		local meta = getmetatable(value)
+		return meta == nil or meta == DictMeta or meta == SetMeta or meta == ViewMeta
+	end
+	if unsupported(a) or unsupported(b) then
+		local function name(value)
+			if value == nil or value == NONE then return "NoneType" end
+			if type(value) == "number" then return if value % 1 == 0 then "int" else "float" end
+			if type(value) == "boolean" then return "bool" end
+			return typeName(value)
+		end
+		fail("TypeError: unsupported operand type(s) for *: '" .. name(a) .. "' and '" .. name(b) .. "'")
 	end
 	if type(b) == "number" then
 		if type(a) == "string" then
