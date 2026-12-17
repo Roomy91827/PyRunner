@@ -111,7 +111,7 @@ local function __pylt(a, b)
 	if (first and first.__pycompare) or (second and second.__pycompare) then return __pyX.compare("<", a, b) end
 	if __pyNumbers.isNumeric(a) and __pyNumbers.isNumeric(b) then return __pyNumbers.compare(a, b) == -1 end
 	if type(a) == "string" and type(b) == "string" then return a < b end
-	error("TypeError: these values cannot be ordered", 0)
+	return __pyX.lessThan(a, b) -- lists, tuples, sets; raises TypeError for the rest
 end]])
 helper("__pyle", { "__pylt", "__pyeq", "__pyX" }, [[
 local function __pyle(a, b)
@@ -398,7 +398,7 @@ return function(module, analysis, libraries, root)
 	local function builtin(node, id)
 		if id == "print" then return "function(...) " .. use("__pyprint") .. '(" ", ...) end'
 		elseif id == "sum" or id == "min" or id == "max" then return use("__py" .. id)
-		elseif id == "abs" then return if defined.__abs__ then use("__pyX") .. ".abs" else use("__pyNumbers") .. ".abs"
+		elseif id == "abs" then return use("__pyX") .. ".abs"
 		elseif id == "super" then return fail(node, "super is only supported as super().method(...) inside a method")
 		elseif EXTRA_BUILTINS[id] or EXCEPTIONS[id] then return use("__pyX") .. "." .. id
 		end
@@ -794,10 +794,9 @@ return function(module, analysis, libraries, root)
 		elseif kind == "Not" then return "(not " .. test(node.operand) .. ")"
 		elseif kind == "Negate" then
 			if node.operand.kind == "Number" and string.match(node.operand.raw, "^[1-9]%d?%d?%d?%d?%d?%d?%d?$") then return "-" .. node.operand.raw end
-			return (if defined.__neg__ then use("__pyX") else use("__pyNumbers")) .. ".negate(" .. expr(node.operand) .. ")"
+			return use("__pyX") .. ".negate(" .. expr(node.operand) .. ")"
 		elseif kind == "Positive" then
-			if defined.__pos__ then return use("__pyX") .. ".positive(" .. expr(node.operand) .. ")" end
-			return expr(node.operand)
+			return use("__pyX") .. ".positive(" .. expr(node.operand) .. ")"
 		elseif kind == "Invert" then
 			return use("__pyX") .. ".invert(" .. expr(node.operand) .. ")"
 		elseif kind == "Call" then return callExpr(node)
