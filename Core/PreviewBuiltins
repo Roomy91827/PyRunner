@@ -75,22 +75,30 @@ function B.input(...)
 end
 
 ------------------------------------------------------------ ordering
+local sameValue -- assigned once the interpreter bridge is available
 local function lessThan(a, b)
 	local first = type(a) == "table" and getmetatable(a)
 	local second = type(b) == "table" and getmetatable(b)
 	if (first and first.__pycompare) or (second and second.__pycompare) then return py.truthy(B.compare("<", a, b)) end
 	if Numbers.isNumeric(a) and Numbers.isNumeric(b) then return Numbers.compare(a, b) == -1 end
 	if type(a) == "string" and type(b) == "string" then return a < b end
+	if first and second and first == second and first == py.SetMeta then
+		if #a.list >= #b.list then return false end -- proper subset
+		for key in a.has do if not b.has[key] then return false end end
+		return true
+	end
 	if (py.isTuple(a) and py.isTuple(b)) or (builtins.isinstance(a, builtins.list) and builtins.isinstance(b, builtins.list)) then
 		for i = 1, math.min(#a, #b) do
 			local x, y = py.load(a[i]), py.load(b[i])
-			if lessThan(x, y) then return true end
-			if lessThan(y, x) then return false end
+			-- Equal items are skipped, even ones that cannot be ordered (None, dicts).
+			if not sameValue(x, y) then return lessThan(x, y) end
 		end
 		return #a < #b
 	end
 	return fail("TypeError: these values cannot be ordered")
 end
+
+B.lessThan = lessThan
 
 -- options: { key = function, reverse = bool }
 function B.sorted(iterable, options)
@@ -581,19 +589,42 @@ function B.compare(op, a, b)
 end
 
 -- __neg__, __pos__ and __abs__; anything else gets the ordinary operation.
+local VECTORS = { Vector2 = true, Vector3 = true, Vector2int16 = true, Vector3int16 = true, UDim = true, UDim2 = true, vector = true }
+local function badOperand(symbol, value)
+	local name = if value == nil then "NoneType" else tostring(B.nameOf(B.type(value)))
+	fail("TypeError: bad operand type for " .. symbol .. ": '" .. name .. "'")
+end
+
+-- Library types with their own unary operators (Counter).
+local function libraryUnary(symbol, value)
+	local custom = py.subtypes[value or false]
+	if custom and custom.unary then return custom.unary(symbol, value) end
+	return nil
+end
+
 function B.negate(value)
 	local method = methodOf(value, "__neg__")
 	if method then return method(value) end
+	local made = libraryUnary("-", value)
+	if made ~= nil then return made end
+	if VECTORS[typeof(value)] then return -value end
+	if not Numbers.isNumeric(value) then badOperand("unary -", value) end
 	return Numbers.negate(value)
 end
 function B.positive(value)
 	local method = methodOf(value, "__pos__")
 	if method then return method(value) end
+	local made = libraryUnary("+", value)
+	if made ~= nil then return made end
+	if VECTORS[typeof(value)] then return value end
+	if not Numbers.isNumeric(value) then badOperand("unary +", value) end
+	if type(value) == "boolean" then return if value then 1 else 0 end
 	return value
 end
 function B.abs(value)
 	local method = methodOf(value, "__abs__")
 	if method then return method(value) end
+	if not Numbers.isNumeric(value) then badOperand("abs()", value) end
 	return Numbers.abs(value)
 end
 
@@ -604,6 +635,13 @@ local bridge
 local function host()
 	if not bridge then bridge = require(TranslationModule.Interpreter).bridge() end
 	return bridge
+end
+
+sameValue = function(a, b)
+	if a == b then return true end
+	local meta = type(a) == "table" and getmetatable(a)
+	if meta and meta.__pyeq then return py.truthy(meta.__pyeq(a, b)) end
+	return host().equal(a, b)
 end
 
 local function guard(f, ...)
@@ -687,6 +725,11 @@ function B.bitwise(op, a, b, inPlace)
 		if method then return method(a, b) end
 	end
 	if methodOf(a, "__" .. name .. "__") or methodOf(b, "__r" .. name .. "__") then return B.binary(op, a, b) end
+	-- The script's own objects without the method stop here; the interpreter cannot read them.
+	for _, value in { a, b } do
+		local meta = type(value) == "table" and getmetatable(value)
+		if meta and meta.__pyclass and classes[meta.__pyclass] then fail("TypeError: unsupported operand type(s) for " .. op) end
+	end
 	return B.operate(op, a, b, inPlace)
 end
 
