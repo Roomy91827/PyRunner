@@ -56,7 +56,6 @@ local function newNode(kind, name, parent)
 		Text = "", -- the code, kept while the file has no tab
 		Expanded = true,
 		Session = nil, -- the tab showing this file
-		Scratch = false, -- a blank buffer made by a tab: dropped again if closed untouched
 		Deleted = false,
 	}
 end
@@ -296,7 +295,6 @@ function FileExplorer:CreateFile(text, parent)
 
 	local node = newNode("file", defaultName(parent, "file"), parent)
 	node.Text = text or ""
-	node.Scratch = node.Text == ""
 
 	table.insert(parent.Children, node)
 	parent.Expanded = true
@@ -306,19 +304,15 @@ function FileExplorer:CreateFile(text, parent)
 	return node
 end
 
--- A tab closed: the file keeps the text. A blank tab that was never named or
--- typed in leaves no file behind, unless it was the last tab and reopens.
-function FileExplorer:Detach(node, text, keep)
+-- A tab closed: the file stays and keeps the text, even a blank one. Only
+-- Delete in the explorer removes a file.
+function FileExplorer:Detach(node, text)
 	if node.Deleted then
 		return
 	end
 
 	node.Session = nil
 	node.Text = text
-
-	if node.Scratch and not keep and not string.find(text, "%S") then
-		self:_remove(node)
-	end
 
 	self:Refresh()
 end
@@ -344,7 +338,6 @@ function FileExplorer:Rename(node, raw)
 	end
 
 	node.Name = name
-	node.Scratch = false
 
 	self:Refresh()
 	self.cb.renamed(node)
@@ -438,7 +431,6 @@ function FileExplorer:NewFile()
 	end
 
 	local node = self:CreateFile("", self:_targetFolder())
-	node.Scratch = false -- made on purpose: it stays even if closed empty
 
 	self:_select(node)
 	self.cb.open(node)
