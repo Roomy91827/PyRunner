@@ -207,12 +207,13 @@ function Lexer.tokenize(source, options)
 					fail("empty expression in f-string", exprLine, exprCol)
 				end
 			end
-			local converted = false
+			local converted, asRepr = false, false
 			if peek() == "!" then
 				advance()
-				if peek() ~= "s" then
-					fail("only the !s conversion is supported in f-strings")
+				if peek() ~= "s" and peek() ~= "r" then
+					fail("only the !s and !r conversions are supported in f-strings")
 				end
+				asRepr = peek() == "r"
 				advance()
 				converted = true
 			end
@@ -242,7 +243,7 @@ function Lexer.tokenize(source, options)
 			table.insert(parts, {
 				kind = "expr", source = expression, line = exprLine, col = exprCol, spec = spec,
 				extent = debugText and #debugText or nil, -- source plus the = and spaces after it (for highlighting)
-				repr = if debugText and not spec and not converted then true else nil,
+				repr = if asRepr or (debugText and not spec and not converted) then true else nil,
 			})
 		end
 
