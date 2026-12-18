@@ -33,7 +33,6 @@ local RawHighlighter = "https://raw.githubusercontent.com/Roomy91827/PyRunner/re
 local RawAutocomplete = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/Autocomplete"
 local RawRobloxMembers = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/RobloxMembers"
 local RawRobloxApi = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/RobloxApi"
-local RawRobloxApi = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/RobloxApi"
 local RawLuauPreview = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/LuauPreview"
 local RawSearchBar = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/SearchBar"
 local RawFileExplorer = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/FileExplorer"
@@ -772,120 +771,147 @@ G2L["40"]["Text"] = [[PyRunner.exe]];
 G2L["40"]["Name"] = [[FileName]];
 G2L["40"]["Position"] = UDim2.new(0, 0, 0.74, 0);
 
-return G2L["1"], require;
+-- Build the ModuleScript hierarchy expected by Client and the modules.
+-- The GUI objects above are only UI; they must never be used as module keys.
+local Root = G2L["1"]
 
+local BASE_URL = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/"
 
--- Every downloadable ModuleScript in the generated hierarchy.
--- Modules not listed here fall back to Roblox's native require().
+local function makeFolder(parent, name)
+    local folder = Instance.new("Folder")
+    folder.Name = name
+    folder.Parent = parent
+    return folder
+end
+
+local function makeModule(parent, name, relativePath)
+    local module = Instance.new("ModuleScript")
+    module.Name = name
+    module.Parent = parent
+    return module, BASE_URL .. relativePath
+end
+
+local TranslationModule = makeFolder(Root, "TranslationModule")
+local PythonLibraries = makeFolder(TranslationModule, "PythonLibraries")
+
+local ScriptURLs = {}
+local function register(parent, name, path)
+    local module, url = makeModule(parent, name, path)
+    ScriptURLs[module] = url
+    return module
+end
+
+-- TranslationModule children (the shared Python front end and runtime).
+for _, name in ipairs({
+    "AST", "Analyzer", "Coroutines", "Interpreter", "Lexer", "Match",
+    "Numbers", "Parser", "Runtime", "Tests", "LuauGenerator", "PreviewBuiltins",
+}) do
+    register(TranslationModule, name, "Core/" .. name)
+end
+
+-- Python standard-library-like modules are children of TranslationModule.PythonLibraries.
+for _, name in ipairs({
+    "builtins", "math", "random", "string", "time", "functools",
+    "json", "io", "collections", "itertools",
+}) do
+    register(PythonLibraries, name, "Libraries/" .. name)
+end
+
+-- Modules directly under the PyRunner ScreenGui.
+for _, name in ipairs({
+    "CodeEditor", "Folding", "Highlighter", "Autocomplete", "RobloxMembers",
+    "RobloxApi", "LuauPreview", "SearchBar", "FileExplorer",
+}) do
+    register(Root, name, name)
+end
+
 local RobloxRequire = require
-
-local ScriptURLs = {
-    -- Root modules
-    [G2L["2"]] = RawClient,
-
-    -- TranslationModule
-    [G2L["3"]] = RawTranslation,
-    [G2L["4"]] = RawAST,
-    [G2L["5"]] = RawLexer,
-    [G2L["6"]] = RawParser,
-    [G2L["7"]] = RawAnalyzer,
-    [G2L["8"]] = RawRuntime,
-    [G2L["9"]] = RawInterpreter,
-    [G2L["a"]] = RawTests,
-    [G2L["b"]] = RawNumbers,
-    [G2L["c"]] = RawCoroutines,
-    [G2L["d"]] = RawMatch,
-    [G2L["19"]] = RawLuauGenerator,
-    [G2L["1a"]] = RawPreviewBuiltins,
-
-    -- TranslationModule.PythonLibraries
-    [G2L["f"]] = RawMath,
-    [G2L["10"]] = RawRandom,
-    [G2L["11"]] = RawBuiltins,
-    [G2L["12"]] = RawString,
-    [G2L["13"]] = RawTime,
-    [G2L["14"]] = RawFunctools,
-    [G2L["15"]] = RawJson,
-    [G2L["16"]] = RawIo,
-    [G2L["17"]] = RawCollections,
-    [G2L["18"]] = RawIt,
-
-    -- Root UI modules
-    [G2L["1b"]] = RawFolding,
-    [G2L["1c"]] = RawCodeEditor,
-    [G2L["1d"]] = RawHighlighter,
-    [G2L["4c"]] = RawAutocomplete,
-    [G2L["4d"]] = RawRobloxMembers,
-    [G2L["4e"]] = RawLuauPreview,
-    [G2L["4f"]] = RawRobloxApi,
-    [G2L["50"]] = RawSearchBar,
-    [G2L["500"]] = RawFileExplorer,
-}
-
 local ModuleCache = {}
 local ModuleLoaded = {}
 local ModuleLoading = {}
 
-local function Download(URL)
-    local Success, Result = pcall(function()
-        return game:HttpGet(URL)
-    end)
-    if not Success then
-        error("GitHub download failed: " .. tostring(Result), 2)
+local function traceback(message)
+    message = tostring(message)
+    if debug and type(debug.traceback) == "function" then
+        return debug.traceback(message, 2)
     end
-    return Result
+    return message
+end
+
+local function Download(url, label)
+    local ok, source = pcall(function()
+        return game:HttpGet(url)
+    end)
+    if not ok then
+        error(("[PyRunner Loader] Download failed for %s\nURL: %s\n%s")
+            :format(label, url, tostring(source)), 0)
+    end
+    if type(source) ~= "string" or source == "" then
+        error(("[PyRunner Loader] Empty/invalid response for %s\nURL: %s")
+            :format(label, url), 0)
+    end
+    return source
 end
 
 local CustomRequire
-CustomRequire = function(Module)
-    local URL = ScriptURLs[Module]
-    if not URL then
-        return RobloxRequire(Module)
-    end
-    if ModuleLoaded[Module] then
-        return ModuleCache[Module]
-    end
-    if ModuleLoading[Module] then
-        error("Circular module dependency: " .. Module.Name, 2)
+CustomRequire = function(module)
+    local url = ScriptURLs[module]
+    if not url then
+        return RobloxRequire(module)
     end
 
-    ModuleLoading[Module] = true
-    local Success, Result = pcall(function()
-        local Source = Download(URL)
-        local Closure, CompileError = loadstring(Source, Module.Name)
-        if not Closure then
-            error("Compilation failed: " .. tostring(CompileError))
+    if ModuleLoaded[module] then
+        return ModuleCache[module]
+    end
+    if ModuleLoading[module] then
+        error("[PyRunner Loader] Circular require detected at module: " .. module:GetFullName(), 2)
+    end
+
+    ModuleLoading[module] = true
+    local ok, result = xpcall(function()
+        local source = Download(url, module:GetFullName())
+        local chunk, compileError = loadstring(source, "@" .. module:GetFullName())
+        if not chunk then
+            error(("[PyRunner Loader] Compilation failed\nModule: %s\nURL: %s\n%s")
+                :format(module:GetFullName(), url, tostring(compileError)), 0)
         end
-        local Environment = setmetatable({
-            script = Module,
+
+        local environment = setmetatable({
+            script = module,
             require = CustomRequire,
         }, { __index = getfenv(0) })
-        setfenv(Closure, Environment)
-        return Closure()
-    end)
-    ModuleLoading[Module] = nil
-    if not Success then
-        error("Module " .. Module.Name .. " failed: " .. tostring(Result), 2)
+        setfenv(chunk, environment)
+        return chunk()
+    end, traceback)
+    ModuleLoading[module] = nil
+
+    if not ok then
+        error(("[PyRunner Loader] Module initialization failed\nModule: %s\nURL: %s\n%s")
+            :format(module:GetFullName(), url, tostring(result)), 0)
     end
-    ModuleCache[Module] = Result
-    ModuleLoaded[Module] = true
-    return Result
+
+    ModuleCache[module] = result
+    ModuleLoaded[module] = true
+    return result
 end
 
-local ClientSource = Download(RawClient)
-local ClientClosure, ClientError = loadstring(ClientSource, "Client")
-if not ClientClosure then
-    error("Client compilation failed: " .. tostring(ClientError))
+-- Run Client with a script-like context whose Parent is the generated ScreenGui.
+local ClientSource = Download(BASE_URL .. "Client", "Client")
+local ClientChunk, ClientCompileError = loadstring(ClientSource, "@PyRunner/Client")
+if not ClientChunk then
+    error("[PyRunner Loader] Client compilation failed\nURL: " .. BASE_URL .. "Client\n"
+        .. tostring(ClientCompileError), 0)
 end
+
 local ClientEnvironment = setmetatable({
-    script = G2L["2"],
+    script = { Name = "Client", Parent = Root },
     require = CustomRequire,
 }, { __index = getfenv(0) })
-setfenv(ClientClosure, ClientEnvironment)
+setfenv(ClientChunk, ClientEnvironment)
 
-local Success, ErrorMessage = pcall(ClientClosure)
-if not Success then
-    error("Client failed: " .. tostring(ErrorMessage))
+local ClientOk, ClientResult = xpcall(ClientChunk, traceback)
+if not ClientOk then
+    error("[PyRunner Loader] Client execution failed:\n" .. tostring(ClientResult), 0)
 end
 
-return G2L["1"], CustomRequire
+return Root, CustomRequire
