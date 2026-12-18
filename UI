@@ -1,0 +1,744 @@
+--[=[
+ d888b  db    db d888888b      .d888b.      db      db    db  .d8b.  
+88' Y8b 88    88   `88'        VP  `8D      88      88    88 d8' `8b 
+88      88    88    88            odD'      88      88    88 88ooo88 
+88  ooo 88    88    88          .88'        88      88    88 88~~~88 
+88. ~8~ 88b  d88   .88.        j88.         88booo. 88b  d88 88   88    @uniquadev
+ Y888P  ~Y8888P' Y888888P      888888D      Y88888P ~Y8888P' YP   YP  CONVERTER 
+]=]
+
+-- Instances: 64 | Scripts: 0 | Modules: 0 | Tags: 0
+local G2L = {};
+
+-- StarterGui.PyRunner
+G2L["1"] = Instance.new("ScreenGui", game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui"));
+G2L["1"]["DisplayOrder"] = 10;
+G2L["1"]["Name"] = [[PyRunner]];
+G2L["1"]["ResetOnSpawn"] = false;
+
+
+-- StarterGui.PyRunner.MainFrame
+G2L["2"] = Instance.new("Frame", G2L["1"]);
+G2L["2"]["Visible"] = false;
+G2L["2"]["BorderSizePixel"] = 0;
+G2L["2"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["2"]["Size"] = UDim2.new(0.6, 0, 0.6, 0);
+G2L["2"]["Position"] = UDim2.new(0.2, 0, 0.12, 0);
+G2L["2"]["Name"] = [[MainFrame]];
+G2L["2"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.TabFrame
+G2L["3"] = Instance.new("Frame", G2L["2"]);
+G2L["3"]["Active"] = true;
+G2L["3"]["BorderSizePixel"] = 0;
+G2L["3"]["BackgroundColor3"] = Color3.fromRGB(241, 241, 241);
+G2L["3"]["AnchorPoint"] = Vector2.new(0.5, 0);
+G2L["3"]["Size"] = UDim2.new(1, 0, 0.065, 0);
+G2L["3"]["Position"] = UDim2.new(0.5, 0, 0, 0);
+G2L["3"]["Name"] = [[TabFrame]];
+
+
+-- StarterGui.PyRunner.MainFrame.TabFrame.TextLabel
+G2L["4"] = Instance.new("TextLabel", G2L["3"]);
+G2L["4"]["BorderSizePixel"] = 0;
+G2L["4"]["TextSize"] = 15;
+G2L["4"]["TextXAlignment"] = Enum.TextXAlignment.Left;
+G2L["4"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["4"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["4"]["TextColor3"] = Color3.fromRGB(0, 0, 0);
+G2L["4"]["BackgroundTransparency"] = 1;
+G2L["4"]["AnchorPoint"] = Vector2.new(0, 0.5);
+G2L["4"]["Size"] = UDim2.new(0.7, 0, 1, 0);
+G2L["4"]["Text"] = [[PyRunner]];
+G2L["4"]["Position"] = UDim2.new(0, 0, 0.5, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.TabFrame.TextLabel.UIPadding
+G2L["5"] = Instance.new("UIPadding", G2L["4"]);
+G2L["5"]["PaddingLeft"] = UDim.new(0.02, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.TabFrame.Minimize
+G2L["6"] = Instance.new("TextButton", G2L["3"]);
+G2L["6"]["BorderSizePixel"] = 0;
+G2L["6"]["TextSize"] = 15;
+G2L["6"]["TextColor3"] = Color3.fromRGB(0, 0, 0);
+G2L["6"]["BackgroundColor3"] = Color3.fromRGB(241, 241, 241);
+G2L["6"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["6"]["Size"] = UDim2.new(0.06, 0, 1, 0);
+G2L["6"]["Text"] = [[_]];
+G2L["6"]["Name"] = [[Minimize]];
+G2L["6"]["Position"] = UDim2.new(0.82, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.TabFrame.Maximize
+G2L["7"] = Instance.new("TextButton", G2L["3"]);
+G2L["7"]["BorderSizePixel"] = 0;
+G2L["7"]["TextSize"] = 15;
+G2L["7"]["TextColor3"] = Color3.fromRGB(0, 0, 0);
+G2L["7"]["BackgroundColor3"] = Color3.fromRGB(241, 241, 241);
+G2L["7"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["7"]["Size"] = UDim2.new(0.06, 0, 1, 0);
+G2L["7"]["Text"] = [[□]];
+G2L["7"]["Name"] = [[Maximize]];
+G2L["7"]["Position"] = UDim2.new(0.88, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.TabFrame.Close
+G2L["8"] = Instance.new("TextButton", G2L["3"]);
+G2L["8"]["BorderSizePixel"] = 0;
+G2L["8"]["TextSize"] = 15;
+G2L["8"]["TextColor3"] = Color3.fromRGB(0, 0, 0);
+G2L["8"]["BackgroundColor3"] = Color3.fromRGB(241, 241, 241);
+G2L["8"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["8"]["Size"] = UDim2.new(0.06, 0, 1, 0);
+G2L["8"]["Text"] = [[X]];
+G2L["8"]["Name"] = [[Close]];
+G2L["8"]["Position"] = UDim2.new(0.94, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame
+G2L["9"] = Instance.new("Frame", G2L["2"]);
+G2L["9"]["BorderSizePixel"] = 0;
+G2L["9"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["9"]["AnchorPoint"] = Vector2.new(0.5, 1);
+G2L["9"]["Size"] = UDim2.new(1, 0, 0.875, 0);
+G2L["9"]["Position"] = UDim2.new(0.5, 0, 1, 0);
+G2L["9"]["Name"] = [[ConsoleFrame]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.UIStroke
+G2L["a"] = Instance.new("UIStroke", G2L["9"]);
+G2L["a"]["Color"] = Color3.fromRGB(111, 111, 111);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Editor
+G2L["b"] = Instance.new("ScrollingFrame", G2L["9"]);
+G2L["b"]["ScrollingDirection"] = Enum.ScrollingDirection.Y;
+G2L["b"]["BorderSizePixel"] = 0;
+G2L["b"]["CanvasSize"] = UDim2.new(0, 0, 0, 0);
+G2L["b"]["Name"] = [[Editor]];
+G2L["b"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["b"]["AnchorPoint"] = Vector2.new(0.5, 0);
+G2L["b"]["AutomaticCanvasSize"] = Enum.AutomaticSize.Y;
+G2L["b"]["Size"] = UDim2.new(1, 0, 0.56, 0);
+G2L["b"]["Position"] = UDim2.new(0.5, 0, 0, 0);
+G2L["b"]["ScrollBarThickness"] = 8;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Editor.TextLabel
+G2L["c"] = Instance.new("TextLabel", G2L["b"]);
+G2L["c"]["BorderSizePixel"] = 0;
+G2L["c"]["TextSize"] = 15;
+G2L["c"]["TextXAlignment"] = Enum.TextXAlignment.Right;
+G2L["c"]["TextYAlignment"] = Enum.TextYAlignment.Top;
+G2L["c"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["c"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["c"]["TextColor3"] = Color3.fromRGB(151, 151, 171);
+G2L["c"]["BackgroundTransparency"] = 1;
+G2L["c"]["Size"] = UDim2.new(0.06, 0, 1, 0);
+G2L["c"]["Text"] = [[1
+2
+3
+4
+5]];
+G2L["c"]["AutomaticSize"] = Enum.AutomaticSize.Y;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Editor.Highlight
+G2L["d"] = Instance.new("TextLabel", G2L["b"]);
+G2L["d"]["BorderSizePixel"] = 0;
+G2L["d"]["TextSize"] = 15;
+G2L["d"]["TextXAlignment"] = Enum.TextXAlignment.Left;
+G2L["d"]["TextYAlignment"] = Enum.TextYAlignment.Top;
+G2L["d"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["d"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["d"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["d"]["BackgroundTransparency"] = 1;
+G2L["d"]["RichText"] = true;
+G2L["d"]["Size"] = UDim2.new(0.915, 0, 1, 0);
+G2L["d"]["Text"] = [[]];
+G2L["d"]["Name"] = [[Highlight]];
+G2L["d"]["Position"] = UDim2.new(0.075, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Editor.Input
+G2L["e"] = Instance.new("TextBox", G2L["b"]);
+G2L["e"]["Name"] = [[Input]];
+G2L["e"]["TextXAlignment"] = Enum.TextXAlignment.Left;
+G2L["e"]["ZIndex"] = 2;
+G2L["e"]["BorderSizePixel"] = 0;
+G2L["e"]["TextTransparency"] = 1;
+G2L["e"]["TextSize"] = 15;
+G2L["e"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["e"]["TextYAlignment"] = Enum.TextYAlignment.Top;
+G2L["e"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["e"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["e"]["AutomaticSize"] = Enum.AutomaticSize.XY;
+G2L["e"]["MultiLine"] = true;
+G2L["e"]["ClearTextOnFocus"] = false;
+G2L["e"]["Size"] = UDim2.new(0.915, 0, 1, 0);
+G2L["e"]["Position"] = UDim2.new(0.075, 0, 0, 0);
+G2L["e"]["Text"] = [[def add(a, b):
+    return a + b
+
+for i in range(3):
+    print(f"{i} + 10 = {add(i, 10)}")]];
+G2L["e"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Editor.Input.Caret
+G2L["f"] = Instance.new("Frame", G2L["e"]);
+G2L["f"]["Visible"] = false;
+G2L["f"]["ZIndex"] = 5;
+G2L["f"]["BorderSizePixel"] = 0;
+G2L["f"]["BackgroundColor3"] = Color3.fromRGB(255, 255, 255);
+G2L["f"]["Size"] = UDim2.new(0.005, 0, 0, 16);
+G2L["f"]["Name"] = [[Caret]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Editor.Selection
+G2L["10"] = Instance.new("Folder", G2L["b"]);
+G2L["10"]["Name"] = [[Selection]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame
+G2L["11"] = Instance.new("Frame", G2L["9"]);
+G2L["11"]["BorderSizePixel"] = 0;
+G2L["11"]["BackgroundColor3"] = Color3.fromRGB(0, 27, 65);
+G2L["11"]["AnchorPoint"] = Vector2.new(0.5, 0);
+G2L["11"]["Size"] = UDim2.new(1, 0, 0.065, 0);
+G2L["11"]["Position"] = UDim2.new(0.5, 0, 0.56, 0);
+G2L["11"]["Name"] = [[OptionsFrame]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.Run
+G2L["12"] = Instance.new("TextButton", G2L["11"]);
+G2L["12"]["BorderSizePixel"] = 0;
+G2L["12"]["TextSize"] = 15;
+G2L["12"]["TextColor3"] = Color3.fromRGB(121, 231, 131);
+G2L["12"]["BackgroundColor3"] = Color3.fromRGB(0, 27, 65);
+G2L["12"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["12"]["Size"] = UDim2.new(0.12, 0, 1, 0);
+G2L["12"]["LayoutOrder"] = 1;
+G2L["12"]["Text"] = [[Run]];
+G2L["12"]["Name"] = [[Run]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.Stop
+G2L["13"] = Instance.new("TextButton", G2L["11"]);
+G2L["13"]["BorderSizePixel"] = 0;
+G2L["13"]["TextSize"] = 15;
+G2L["13"]["TextColor3"] = Color3.fromRGB(255, 111, 111);
+G2L["13"]["BackgroundColor3"] = Color3.fromRGB(0, 27, 65);
+G2L["13"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["13"]["Size"] = UDim2.new(0.12, 0, 1, 0);
+G2L["13"]["LayoutOrder"] = 2;
+G2L["13"]["Text"] = [[Stop]];
+G2L["13"]["Name"] = [[Stop]];
+G2L["13"]["Position"] = UDim2.new(0.12, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.Clear
+G2L["14"] = Instance.new("TextButton", G2L["11"]);
+G2L["14"]["BorderSizePixel"] = 0;
+G2L["14"]["TextSize"] = 15;
+G2L["14"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["14"]["BackgroundColor3"] = Color3.fromRGB(0, 27, 65);
+G2L["14"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["14"]["Size"] = UDim2.new(0.18, 0, 1, 0);
+G2L["14"]["LayoutOrder"] = 3;
+G2L["14"]["Text"] = [[Clear code]];
+G2L["14"]["Name"] = [[Clear]];
+G2L["14"]["Position"] = UDim2.new(0.24, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.ClearOutput
+G2L["15"] = Instance.new("TextButton", G2L["11"]);
+G2L["15"]["BorderSizePixel"] = 0;
+G2L["15"]["TextSize"] = 15;
+G2L["15"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["15"]["BackgroundColor3"] = Color3.fromRGB(0, 27, 65);
+G2L["15"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["15"]["Size"] = UDim2.new(0.18, 0, 1, 0);
+G2L["15"]["LayoutOrder"] = 4;
+G2L["15"]["Text"] = [[Clear output]];
+G2L["15"]["Name"] = [[ClearOutput]];
+G2L["15"]["Position"] = UDim2.new(0.42, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.TextLabel
+G2L["16"] = Instance.new("TextLabel", G2L["11"]);
+G2L["16"]["BorderSizePixel"] = 0;
+G2L["16"]["TextSize"] = 15;
+G2L["16"]["TextXAlignment"] = Enum.TextXAlignment.Right;
+G2L["16"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["16"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["16"]["TextColor3"] = Color3.fromRGB(151, 151, 171);
+G2L["16"]["BackgroundTransparency"] = 1;
+G2L["16"]["Size"] = UDim2.new(0.29, 0, 1, 0);
+G2L["16"]["Text"] = [[Ctrl+Enter to run]];
+G2L["16"]["LayoutOrder"] = 6;
+G2L["16"]["Position"] = UDim2.new(0.7, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.TextLabel.UIPadding
+G2L["17"] = Instance.new("UIPadding", G2L["16"]);
+G2L["17"]["PaddingRight"] = UDim.new(0.04, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.UIListLayout
+G2L["18"] = Instance.new("UIListLayout", G2L["11"]);
+G2L["18"]["SortOrder"] = Enum.SortOrder.LayoutOrder;
+G2L["18"]["FillDirection"] = Enum.FillDirection.Horizontal;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.OptionsFrame.Split
+G2L["19"] = Instance.new("TextButton", G2L["11"]);
+G2L["19"]["BorderSizePixel"] = 0;
+G2L["19"]["TextSize"] = 15;
+G2L["19"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["19"]["BackgroundColor3"] = Color3.fromRGB(0, 27, 65);
+G2L["19"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["19"]["Size"] = UDim2.new(0.1, 0, 1, 0);
+G2L["19"]["LayoutOrder"] = 5;
+G2L["19"]["Text"] = [[Split]];
+G2L["19"]["Name"] = [[Split]];
+G2L["19"]["Position"] = UDim2.new(0.24, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Output
+G2L["1a"] = Instance.new("ScrollingFrame", G2L["9"]);
+G2L["1a"]["ScrollingDirection"] = Enum.ScrollingDirection.Y;
+G2L["1a"]["BorderSizePixel"] = 0;
+G2L["1a"]["CanvasSize"] = UDim2.new(0, 0, 0, 0);
+G2L["1a"]["Name"] = [[Output]];
+G2L["1a"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["1a"]["AnchorPoint"] = Vector2.new(0.5, 1);
+G2L["1a"]["AutomaticCanvasSize"] = Enum.AutomaticSize.Y;
+G2L["1a"]["Size"] = UDim2.new(1, 0, 0.375, 0);
+G2L["1a"]["Position"] = UDim2.new(0.5, 0, 1, 0);
+G2L["1a"]["ScrollBarThickness"] = 8;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Output.UIListLayout
+G2L["1b"] = Instance.new("UIListLayout", G2L["1a"]);
+G2L["1b"]["SortOrder"] = Enum.SortOrder.LayoutOrder;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Output.TextLabel
+G2L["1c"] = Instance.new("TextBox", G2L["1a"]);
+G2L["1c"]["Active"] = false;
+G2L["1c"]["Name"] = [[TextLabel]];
+G2L["1c"]["BorderSizePixel"] = 0;
+G2L["1c"]["TextEditable"] = false;
+G2L["1c"]["TextSize"] = 14;
+G2L["1c"]["TextColor3"] = Color3.fromRGB(0, 0, 0);
+G2L["1c"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["1c"]["RichText"] = true;
+G2L["1c"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["1c"]["AutomaticSize"] = Enum.AutomaticSize.Y;
+G2L["1c"]["Size"] = UDim2.new(0.97, 0, 0, 0);
+G2L["1c"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.ActivityBar
+G2L["1d"] = Instance.new("Frame", G2L["9"]);
+G2L["1d"]["BorderSizePixel"] = 0;
+G2L["1d"]["BackgroundColor3"] = Color3.fromRGB(0, 15, 39);
+G2L["1d"]["Size"] = UDim2.new(0.05, 0, 0.56, 0);
+G2L["1d"]["Name"] = [[ActivityBar]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.ActivityBar.FilesButton
+G2L["1e"] = Instance.new("TextButton", G2L["1d"]);
+G2L["1e"]["BorderSizePixel"] = 0;
+G2L["1e"]["TextSize"] = 14;
+G2L["1e"]["AutoButtonColor"] = false;
+G2L["1e"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["1e"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["1e"]["AnchorPoint"] = Vector2.new(0.5, 0);
+G2L["1e"]["BackgroundTransparency"] = 1;
+G2L["1e"]["Size"] = UDim2.new(0.84, 0, 0.1, 0);
+G2L["1e"]["Text"] = [[]];
+G2L["1e"]["Name"] = [[FilesButton]];
+G2L["1e"]["Position"] = UDim2.new(0.5, 0, 0.02, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.ActivityBar.FilesButton.Accent
+G2L["1f"] = Instance.new("Frame", G2L["1e"]);
+G2L["1f"]["BorderSizePixel"] = 0;
+G2L["1f"]["BackgroundColor3"] = Color3.fromRGB(0, 123, 205);
+G2L["1f"]["Size"] = UDim2.new(0.07, 0, 1, 0);
+G2L["1f"]["Name"] = [[Accent]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.ActivityBar.FilesButton.FolderBody
+G2L["20"] = Instance.new("Frame", G2L["1e"]);
+G2L["20"]["BorderSizePixel"] = 0;
+G2L["20"]["BackgroundColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["20"]["Size"] = UDim2.new(0.6, 0, 0.42, 0);
+G2L["20"]["Position"] = UDim2.new(0.2, 0, 0.38, 0);
+G2L["20"]["Name"] = [[FolderBody]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.ActivityBar.FilesButton.FolderTab
+G2L["21"] = Instance.new("Frame", G2L["1e"]);
+G2L["21"]["BorderSizePixel"] = 0;
+G2L["21"]["BackgroundColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["21"]["Size"] = UDim2.new(0.28, 0, 0.11, 0);
+G2L["21"]["Position"] = UDim2.new(0.2, 0, 0.27, 0);
+G2L["21"]["Name"] = [[FolderTab]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Explorer
+G2L["22"] = Instance.new("Frame", G2L["9"]);
+G2L["22"]["BorderSizePixel"] = 0;
+G2L["22"]["BackgroundColor3"] = Color3.fromRGB(0, 23, 57);
+G2L["22"]["ClipsDescendants"] = true;
+G2L["22"]["Size"] = UDim2.new(0.2, 0, 0.56, 0);
+G2L["22"]["Position"] = UDim2.new(0.05, 0, 0, 0);
+G2L["22"]["Name"] = [[Explorer]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Explorer.NewFile
+G2L["23"] = Instance.new("TextButton", G2L["22"]);
+G2L["23"]["TextSize"] = 14;
+G2L["23"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["23"]["BackgroundColor3"] = Color3.fromRGB(0, 35, 81);
+G2L["23"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["23"]["BorderColor3"] = Color3.fromRGB(0, 15, 39);
+G2L["23"]["Text"] = [[+ File]];
+G2L["23"]["Name"] = [[NewFile]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Explorer.NewFolder
+G2L["24"] = Instance.new("TextButton", G2L["22"]);
+G2L["24"]["TextSize"] = 14;
+G2L["24"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["24"]["BackgroundColor3"] = Color3.fromRGB(0, 35, 81);
+G2L["24"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["24"]["BorderColor3"] = Color3.fromRGB(0, 15, 39);
+G2L["24"]["Text"] = [[+ Folder]];
+G2L["24"]["Name"] = [[NewFolder]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Explorer.Rename
+G2L["25"] = Instance.new("TextButton", G2L["22"]);
+G2L["25"]["TextSize"] = 14;
+G2L["25"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["25"]["BackgroundColor3"] = Color3.fromRGB(0, 35, 81);
+G2L["25"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["25"]["BorderColor3"] = Color3.fromRGB(0, 15, 39);
+G2L["25"]["Text"] = [[Rename]];
+G2L["25"]["Name"] = [[Rename]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Explorer.Delete
+G2L["26"] = Instance.new("TextButton", G2L["22"]);
+G2L["26"]["TextSize"] = 14;
+G2L["26"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["26"]["BackgroundColor3"] = Color3.fromRGB(0, 35, 81);
+G2L["26"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["26"]["BorderColor3"] = Color3.fromRGB(0, 15, 39);
+G2L["26"]["Text"] = [[Delete]];
+G2L["26"]["Name"] = [[Delete]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Explorer.List
+G2L["27"] = Instance.new("ScrollingFrame", G2L["22"]);
+G2L["27"]["ScrollingDirection"] = Enum.ScrollingDirection.Y;
+G2L["27"]["BorderSizePixel"] = 0;
+G2L["27"]["CanvasSize"] = UDim2.new(0, 0, 1, 0);
+G2L["27"]["VerticalScrollBarInset"] = Enum.ScrollBarInset.Always;
+G2L["27"]["Name"] = [[List]];
+G2L["27"]["Size"] = UDim2.new(1, 0, 0.8, 0);
+G2L["27"]["ScrollBarImageColor3"] = Color3.fromRGB(151, 151, 171);
+G2L["27"]["Position"] = UDim2.new(0, 0, 0.2, 0);
+G2L["27"]["ScrollBarThickness"] = 4;
+G2L["27"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Explorer.List.RowTemplate
+G2L["28"] = Instance.new("TextButton", G2L["27"]);
+G2L["28"]["BorderSizePixel"] = 0;
+G2L["28"]["TextSize"] = 14;
+G2L["28"]["AutoButtonColor"] = false;
+G2L["28"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["28"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["28"]["BackgroundTransparency"] = 1;
+G2L["28"]["Size"] = UDim2.new(1, 0, 0.1, 0);
+G2L["28"]["Text"] = [[]];
+G2L["28"]["Name"] = [[RowTemplate]];
+G2L["28"]["Visible"] = false;
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Explorer.List.RowTemplate.Arrow
+G2L["29"] = Instance.new("TextLabel", G2L["28"]);
+G2L["29"]["BorderSizePixel"] = 0;
+G2L["29"]["TextSize"] = 14;
+G2L["29"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["29"]["TextColor3"] = Color3.fromRGB(151, 151, 171);
+G2L["29"]["BackgroundTransparency"] = 1;
+G2L["29"]["Size"] = UDim2.new(0.1, 0, 1, 0);
+G2L["29"]["Text"] = [[>]];
+G2L["29"]["Name"] = [[Arrow]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Explorer.List.RowTemplate.Label
+G2L["2a"] = Instance.new("TextLabel", G2L["28"]);
+G2L["2a"]["TextTruncate"] = Enum.TextTruncate.AtEnd;
+G2L["2a"]["BorderSizePixel"] = 0;
+G2L["2a"]["TextSize"] = 14;
+G2L["2a"]["TextXAlignment"] = Enum.TextXAlignment.Left;
+G2L["2a"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["2a"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["2a"]["BackgroundTransparency"] = 1;
+G2L["2a"]["Size"] = UDim2.new(0.8, 0, 1, 0);
+G2L["2a"]["Text"] = [[name]];
+G2L["2a"]["Name"] = [[Label]];
+G2L["2a"]["Position"] = UDim2.new(0.1, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Explorer.List.RowTemplate.Dot
+G2L["2b"] = Instance.new("Frame", G2L["28"]);
+G2L["2b"]["BorderSizePixel"] = 0;
+G2L["2b"]["BackgroundColor3"] = Color3.fromRGB(0, 123, 205);
+G2L["2b"]["AnchorPoint"] = Vector2.new(1, 0.5);
+G2L["2b"]["Size"] = UDim2.new(0.04, 0, 0.3, 0);
+G2L["2b"]["Position"] = UDim2.new(0.97, 0, 0.5, 0);
+G2L["2b"]["Name"] = [[Dot]];
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Explorer.List.RowTemplate.Dot.UICorner
+G2L["2c"] = Instance.new("UICorner", G2L["2b"]);
+G2L["2c"]["CornerRadius"] = UDim.new(1, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.ConsoleFrame.Explorer.Divider
+G2L["2d"] = Instance.new("Frame", G2L["22"]);
+G2L["2d"]["ZIndex"] = 3;
+G2L["2d"]["BorderSizePixel"] = 0;
+G2L["2d"]["BackgroundColor3"] = Color3.fromRGB(61, 91, 151);
+G2L["2d"]["Size"] = UDim2.new(0.006, 0, 1, 0);
+G2L["2d"]["Position"] = UDim2.new(0.994, 0, 0, 0);
+G2L["2d"]["Name"] = [[Divider]];
+
+
+-- StarterGui.PyRunner.MainFrame.ResizeRight
+G2L["2e"] = Instance.new("Frame", G2L["2"]);
+G2L["2e"]["Active"] = true;
+G2L["2e"]["ZIndex"] = 10;
+G2L["2e"]["BorderSizePixel"] = 0;
+G2L["2e"]["Size"] = UDim2.new(0.02, 0, 1, 0);
+G2L["2e"]["Position"] = UDim2.new(1, 0, 0, 0);
+G2L["2e"]["Name"] = [[ResizeRight]];
+G2L["2e"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.ResizeLeft
+G2L["2f"] = Instance.new("Frame", G2L["2"]);
+G2L["2f"]["Active"] = true;
+G2L["2f"]["ZIndex"] = 10;
+G2L["2f"]["BorderSizePixel"] = 0;
+G2L["2f"]["AnchorPoint"] = Vector2.new(1, 0);
+G2L["2f"]["Size"] = UDim2.new(0.02, 0, 1, 0);
+G2L["2f"]["Name"] = [[ResizeLeft]];
+G2L["2f"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.ResizeBottom
+G2L["30"] = Instance.new("Frame", G2L["2"]);
+G2L["30"]["Active"] = true;
+G2L["30"]["ZIndex"] = 10;
+G2L["30"]["BorderSizePixel"] = 0;
+G2L["30"]["Size"] = UDim2.new(1, 0, 0.03, 0);
+G2L["30"]["Position"] = UDim2.new(0, 0, 1, 0);
+G2L["30"]["Name"] = [[ResizeBottom]];
+G2L["30"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.ResizeCorner
+G2L["31"] = Instance.new("Frame", G2L["2"]);
+G2L["31"]["Active"] = true;
+G2L["31"]["ZIndex"] = 10;
+G2L["31"]["BorderSizePixel"] = 0;
+G2L["31"]["Size"] = UDim2.new(0.02, 0, 0.03, 0);
+G2L["31"]["Position"] = UDim2.new(1, 0, 1, 0);
+G2L["31"]["Name"] = [[ResizeCorner]];
+G2L["31"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.ResizeCornerLeft
+G2L["32"] = Instance.new("Frame", G2L["2"]);
+G2L["32"]["Active"] = true;
+G2L["32"]["ZIndex"] = 10;
+G2L["32"]["BorderSizePixel"] = 0;
+G2L["32"]["AnchorPoint"] = Vector2.new(1, 0);
+G2L["32"]["Size"] = UDim2.new(0.02, 0, 0.03, 0);
+G2L["32"]["Position"] = UDim2.new(0, 0, 1, 0);
+G2L["32"]["Name"] = [[ResizeCornerLeft]];
+G2L["32"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.TabBar
+G2L["33"] = Instance.new("Frame", G2L["2"]);
+G2L["33"]["BorderSizePixel"] = 0;
+G2L["33"]["Size"] = UDim2.new(1, 0, 0.06, 0);
+G2L["33"]["Position"] = UDim2.new(0, 0, 0.065, 0);
+G2L["33"]["Name"] = [[TabBar]];
+G2L["33"]["BackgroundTransparency"] = 1;
+
+
+-- StarterGui.PyRunner.MainFrame.TabBar.TabTemplate
+G2L["34"] = Instance.new("Frame", G2L["33"]);
+G2L["34"]["Visible"] = false;
+G2L["34"]["BackgroundColor3"] = Color3.fromRGB(213, 209, 201);
+G2L["34"]["AnchorPoint"] = Vector2.new(0, 1);
+G2L["34"]["Size"] = UDim2.new(0.22, 0, 0.86, 0);
+G2L["34"]["BorderColor3"] = Color3.fromRGB(161, 161, 161);
+G2L["34"]["Name"] = [[TabTemplate]];
+
+
+-- StarterGui.PyRunner.MainFrame.TabBar.TabTemplate.Title
+G2L["35"] = Instance.new("TextButton", G2L["34"]);
+G2L["35"]["TextSize"] = 15;
+G2L["35"]["TextColor3"] = Color3.fromRGB(71, 71, 71);
+G2L["35"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["35"]["BackgroundTransparency"] = 1;
+G2L["35"]["Size"] = UDim2.new(0.72, 0, 1, 0);
+G2L["35"]["Text"] = [[PS 1]];
+G2L["35"]["Name"] = [[Title]];
+
+
+-- StarterGui.PyRunner.MainFrame.TabBar.TabTemplate.Close
+G2L["36"] = Instance.new("TextButton", G2L["34"]);
+G2L["36"]["TextSize"] = 15;
+G2L["36"]["TextColor3"] = Color3.fromRGB(71, 71, 71);
+G2L["36"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["36"]["BackgroundTransparency"] = 1;
+G2L["36"]["Size"] = UDim2.new(0.28, 0, 1, 0);
+G2L["36"]["Text"] = [[x]];
+G2L["36"]["Name"] = [[Close]];
+G2L["36"]["Position"] = UDim2.new(0.72, 0, 0, 0);
+
+
+-- StarterGui.PyRunner.MainFrame.TabBar.NewTab
+G2L["37"] = Instance.new("TextButton", G2L["33"]);
+G2L["37"]["TextSize"] = 15;
+G2L["37"]["TextColor3"] = Color3.fromRGB(0, 0, 0);
+G2L["37"]["BackgroundColor3"] = Color3.fromRGB(213, 209, 201);
+G2L["37"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["37"]["AnchorPoint"] = Vector2.new(0, 1);
+G2L["37"]["Size"] = UDim2.new(0.05, 0, 0.86, 0);
+G2L["37"]["BorderColor3"] = Color3.fromRGB(161, 161, 161);
+G2L["37"]["Text"] = [[+]];
+G2L["37"]["Name"] = [[NewTab]];
+
+
+-- StarterGui.PyRunner.Reopen
+G2L["38"] = Instance.new("TextButton", G2L["1"]);
+G2L["38"]["BorderSizePixel"] = 0;
+G2L["38"]["TextSize"] = 15;
+G2L["38"]["AutoButtonColor"] = false;
+G2L["38"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["38"]["BackgroundColor3"] = Color3.fromRGB(0, 121, 216);
+G2L["38"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["38"]["BackgroundTransparency"] = 1;
+G2L["38"]["Size"] = UDim2.new(0.05, 0, 0.05, 0);
+G2L["38"]["Text"] = [[]];
+G2L["38"]["Name"] = [[Reopen]];
+G2L["38"]["Position"] = UDim2.new(0.01, 0, 0.75, 0);
+
+
+-- StarterGui.PyRunner.Reopen.Icon
+G2L["39"] = Instance.new("Frame", G2L["38"]);
+G2L["39"]["ZIndex"] = 2;
+G2L["39"]["BackgroundColor3"] = Color3.fromRGB(241, 241, 241);
+G2L["39"]["AnchorPoint"] = Vector2.new(0.5, 0);
+G2L["39"]["Size"] = UDim2.new(0.68, 0, 0.68, 0);
+G2L["39"]["Position"] = UDim2.new(0.5, 0, 0.04, 0);
+G2L["39"]["BorderColor3"] = Color3.fromRGB(111, 111, 111);
+G2L["39"]["Name"] = [[Icon]];
+
+
+-- StarterGui.PyRunner.Reopen.Icon.UIAspectRatioConstraint
+G2L["3a"] = Instance.new("UIAspectRatioConstraint", G2L["39"]);
+G2L["3a"]["AspectRatio"] = 1.1;
+
+
+-- StarterGui.PyRunner.Reopen.Icon.TitleBar
+G2L["3b"] = Instance.new("Frame", G2L["39"]);
+G2L["3b"]["ZIndex"] = 3;
+G2L["3b"]["BorderSizePixel"] = 0;
+G2L["3b"]["BackgroundColor3"] = Color3.fromRGB(0, 121, 216);
+G2L["3b"]["Size"] = UDim2.new(1, 0, 0.22, 0);
+G2L["3b"]["Name"] = [[TitleBar]];
+
+
+-- StarterGui.PyRunner.Reopen.Icon.TitleBar.Dot1
+G2L["3c"] = Instance.new("Frame", G2L["3b"]);
+G2L["3c"]["ZIndex"] = 4;
+G2L["3c"]["BorderSizePixel"] = 0;
+G2L["3c"]["BackgroundColor3"] = Color3.fromRGB(255, 255, 255);
+G2L["3c"]["AnchorPoint"] = Vector2.new(0, 0.5);
+G2L["3c"]["Size"] = UDim2.new(0.08, 0, 0.5, 0);
+G2L["3c"]["Position"] = UDim2.new(0.65, 0, 0.5, 0);
+G2L["3c"]["Name"] = [[Dot1]];
+
+
+-- StarterGui.PyRunner.Reopen.Icon.TitleBar.Dot2
+G2L["3d"] = Instance.new("Frame", G2L["3b"]);
+G2L["3d"]["ZIndex"] = 4;
+G2L["3d"]["BorderSizePixel"] = 0;
+G2L["3d"]["BackgroundColor3"] = Color3.fromRGB(255, 255, 255);
+G2L["3d"]["AnchorPoint"] = Vector2.new(0, 0.5);
+G2L["3d"]["Size"] = UDim2.new(0.08, 0, 0.5, 0);
+G2L["3d"]["Position"] = UDim2.new(0.76, 0, 0.5, 0);
+G2L["3d"]["Name"] = [[Dot2]];
+
+
+-- StarterGui.PyRunner.Reopen.Icon.TitleBar.Dot3
+G2L["3e"] = Instance.new("Frame", G2L["3b"]);
+G2L["3e"]["ZIndex"] = 4;
+G2L["3e"]["BorderSizePixel"] = 0;
+G2L["3e"]["BackgroundColor3"] = Color3.fromRGB(233, 66, 61);
+G2L["3e"]["AnchorPoint"] = Vector2.new(0, 0.5);
+G2L["3e"]["Size"] = UDim2.new(0.08, 0, 0.5, 0);
+G2L["3e"]["Position"] = UDim2.new(0.87, 0, 0.5, 0);
+G2L["3e"]["Name"] = [[Dot3]];
+
+
+-- StarterGui.PyRunner.Reopen.Icon.Glyph
+G2L["3f"] = Instance.new("TextLabel", G2L["39"]);
+G2L["3f"]["TextWrapped"] = true;
+G2L["3f"]["ZIndex"] = 3;
+G2L["3f"]["BorderSizePixel"] = 0;
+G2L["3f"]["TextScaled"] = true;
+G2L["3f"]["BackgroundColor3"] = Color3.fromRGB(2, 37, 87);
+G2L["3f"]["FontFace"] = Font.new([[rbxasset://fonts/families/Inconsolata.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["3f"]["TextColor3"] = Color3.fromRGB(239, 238, 241);
+G2L["3f"]["Size"] = UDim2.new(0.84, 0, 0.63, 0);
+G2L["3f"]["Text"] = [[PS>_]];
+G2L["3f"]["Name"] = [[Glyph]];
+G2L["3f"]["Position"] = UDim2.new(0.08, 0, 0.29, 0);
+
+
+-- StarterGui.PyRunner.Reopen.FileName
+G2L["40"] = Instance.new("TextLabel", G2L["38"]);
+G2L["40"]["TextWrapped"] = true;
+G2L["40"]["TextStrokeTransparency"] = 0.3;
+G2L["40"]["ZIndex"] = 3;
+G2L["40"]["TextScaled"] = true;
+G2L["40"]["FontFace"] = Font.new([[rbxasset://fonts/families/SourceSansPro.json]], Enum.FontWeight.Regular, Enum.FontStyle.Normal);
+G2L["40"]["TextColor3"] = Color3.fromRGB(255, 255, 255);
+G2L["40"]["BackgroundTransparency"] = 1;
+G2L["40"]["Size"] = UDim2.new(1, 0, 0.24, 0);
+G2L["40"]["Text"] = [[PyRunner.exe]];
+G2L["40"]["Name"] = [[FileName]];
+G2L["40"]["Position"] = UDim2.new(0, 0, 0.74, 0);
+
+
+
+return G2L["1"], require;
