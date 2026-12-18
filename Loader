@@ -38,14 +38,6 @@ local RawSearchBar = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs
 local RawFileExplorer = "https://raw.githubusercontent.com/Roomy91827/PyRunner/refs/heads/main/FileExplorer"
 
 -- PYRUNNER
---[=[
- d888b  db    db d888888b      .d888b.      db      db    db  .d8b.  
-88' Y8b 88    88   `88'        VP  `8D      88      88    88 d8' `8b 
-88      88    88    88            odD'      88      88    88 88ooo88 
-88  ooo 88    88    88          .88'        88      88    88 88~~~88 
-88. ~8~ 88b  d88   .88.        j88.         88booo. 88b  d88 88   88    @uniquadev
- Y888P  ~Y8888P' Y888888P      888888D      Y88888P ~Y8888P' YP   YP  CONVERTER 
-]=]
 
 -- Instances: 64 | Scripts: 0 | Modules: 0 | Tags: 0
 local G2L = {};
@@ -779,8 +771,6 @@ G2L["40"]["Text"] = [[PyRunner.exe]];
 G2L["40"]["Name"] = [[FileName]];
 G2L["40"]["Position"] = UDim2.new(0, 0, 0.74, 0);
 
-return G2L["1"], require;
-
 -- Module hierarchy and remote source registration.
 -- TranslationModule is deliberately a ModuleScript because Client modules call require(script.Parent.TranslationModule).
 local Root = G2L["1"]
@@ -867,6 +857,18 @@ local function Download(url, label)
     local ok, result = pcall(function()
         return game:HttpGet(url)
     end)
+
+    if not ok then
+        -- game:HttpGet is executor-only; fall back to HttpService where Http requests are enabled.
+        local fallbackOk, fallbackResult = pcall(function()
+            return game:GetService("HttpService"):GetAsync(url)
+        end)
+        if fallbackOk then
+            ok, result = true, fallbackResult
+        else
+            result = tostring(result) .. "\nHttpService fallback: " .. tostring(fallbackResult)
+        end
+    end
 
     if not ok then
         error(("[PyRunner Loader] Download failed\nModule: %s\nURL: %s\n%s")
