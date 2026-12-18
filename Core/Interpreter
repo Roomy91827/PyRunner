@@ -4252,6 +4252,7 @@ def as_completed(aws, *, timeout=None):
 
 		-- eval() and exec() from generated Luau pass variables in and read them back.
 		for name, value in options.variables or {} do scope.vars[name] = value end
+		if options.onNamespace then options.onNamespace(scope.vars) end
 		execBlock(module.body, scope)
 		if options.onScope then options.onScope(scope.vars) end
 	end
@@ -4276,6 +4277,9 @@ function Interpreter.globals()
 	for _, name in { "property", "classmethod", "staticmethod" } do
 		if globals[name] == nil then globals[name] = true end
 	end
+	-- require() is added by each running program (it needs that program's module cache), so it is
+	-- not in a bare state; list it anyway so the editor colors it and suggests it.
+	if globals.require == nil then globals.require = function() end end
 	return globals
 end
 
@@ -4337,49 +4341,113 @@ function Interpreter.start(source, options)
 	local handle = {}
 
 	-- require(): modules run once per cache. Without a shared cache, that is once per run.
+	-- A cache entry is { state = "loading" | "loaded" | "failed", value, problem, owner }. While a module
+	-- is loading it belongs to the program that started it: that program stops it when it is stopped,
+	-- and everyone else who asks for it meanwhile (other tasks, other programs) waits for it.
+	local shared = if options.isImport then options.sharedCache else options.requireCache ~= nil
 	local cache, children = options.requireCache or {}, {}
+	local importChain = options.importChain or {} -- the modules being imported on the way to this program
+
+	local function stopError()
+		local node = S.node
+		return { py = true, fatal = true, message = "execution stopped", line = node and node.line or 1, col = node and node.col or 1 }
+	end
+
+	-- A module that never finished loading is dropped, so its waiters fail and a later require can retry.
+	local function abandon(record, reason)
+		local entry = record.entry
+		if entry.state ~= "loading" then return end
+		entry.state, entry.problem = "failed", reason
+		if cache[record.target] == entry then cache[record.target] = nil end
+	end
+
+	-- Stop() and Kill() reach the modules this program imported. With a cache shared between programs,
+	-- only the imports still loading for this program end; finished modules belong to every program.
+	local function propagate(method)
+		for _, record in children do
+			if not shared or record.entry.state == "loading" then
+				record.handle[method](record.handle)
+				abandon(record, "the program importing it was stopped")
+			end
+		end
+	end
+
 	S.globals.require = function(target)
 		if typeof(target) ~= "Instance" or not target:IsA("ModuleScript") then
 			error("TypeError: require() needs a ModuleScript (asset IDs are not allowed)", 0)
 		end
 		local entry = cache[target]
+		if entry and entry.state == "failed" then entry = nil end
+
+		if entry and entry.state == "loading" and importChain[target] then
+			-- A real cycle: this module is (indirectly) importing the module that is importing it. Like
+			-- Python, hand out the module as far as it has run, or fail if it has not even started.
+			if entry.value ~= nil then return entry.value end
+			error("ImportError: circular import of " .. target.Name, 0)
+		end
+
 		if not entry then
-			entry = {}
+			entry = { state = "loading", owner = handle }
 			cache[target] = entry
 			local copy = target:FindFirstChild("PyRunnerSource")
 			if copy then
 				local settings = table.clone(options)
 				settings.requireCache, settings.variables = cache, { script = target }
-				settings.onScope = function(vars) entry.value = { __ismodule = true, attrs = vars } end
-				settings.onDone = function(ok, message) entry.done, entry.problem = true, not ok and message end
-				table.insert(children, Interpreter.start(copy.Value, settings))
+				settings.isImport, settings.sharedCache = true, shared
+				settings.importChain = table.clone(importChain)
+				settings.importChain[target] = true
+				settings.onScope = nil
+				-- The namespace is visible before the body runs, so a cycle can see what is defined so far.
+				settings.onNamespace = function(vars) entry.value = { __ismodule = true, attrs = vars } end
+				settings.onDone = function(ok, message)
+					if entry.state ~= "loading" then return end
+					if ok then
+						entry.state = "loaded"
+					else
+						entry.state, entry.problem = "failed", message
+						if cache[target] == entry then cache[target] = nil end
+					end
+				end
+				local child = Interpreter.start(copy.Value, settings)
+				table.insert(children, { target = target, entry = entry, handle = child })
 			elseif target:HasTag("PyRunner") then
-				entry.done, entry.problem = true, "no code copy; mark it again with the PyRunner plugin"
+				entry.state, entry.problem = "failed", "no code copy; mark it again with the PyRunner plugin"
+				if cache[target] == entry then cache[target] = nil end
 			else
 				local ok, result = pcall(require, target)
-				entry.done, entry.problem = true, not ok and tostring(result)
-				entry.value = if type(result) == "table" then { __ismodule = true, attrs = result } else result
+				if entry.state == "loading" then
+					if ok then
+						entry.value = if type(result) == "table" then { __ismodule = true, attrs = result } else result
+						entry.state = "loaded"
+					else
+						entry.state, entry.problem = "failed", tostring(result)
+						if cache[target] == entry then cache[target] = nil end
+					end
+				end
 			end
-		elseif not entry.done then
-			error("ImportError: circular or unfinished require of " .. target.Name, 0)
 		end
-		while not entry.done do task.wait() end
-		if entry.problem then
-			cache[target] = nil
-			error("ImportError: " .. target.Name .. ": " .. entry.problem, 0)
+
+		-- Another task (or program) may be loading it: wait, but give up when this program is stopped.
+		while entry.state == "loading" do
+			if S.stopped then error(stopError(), 0) end
+			task.wait()
+		end
+		if entry.state == "failed" then
+			error("ImportError: " .. target.Name .. ": " .. tostring(entry.problem), 0)
 		end
 		return entry.value
 	end
-	function handle:Stop() S.stopped = true end
+	function handle:Stop()
+		S.stopped = true
+		propagate("Stop")
+	end
 
 	local main
 
 	-- Stop(), then also disconnect every connection and cancel every thread the program made.
 	function handle:Kill()
 		S.stopped, S.killed = true, true
-		if not options.requireCache then
-			for _, child in children do child:Kill() end
-		end
+		propagate("Kill")
 		if main and coroutine.status(main) == "suspended" then pcall(task.cancel, main) end
 		for _, item in S.resources do
 			if typeof(item) == "RBXScriptConnection" then
